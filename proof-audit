@@ -1,0 +1,2164 @@
+#!/usr/bin/env python3
+"""PDF → 原文审查记录 → 隔离的 Lean 目标 → 中英双语报告。仅依赖 Python 标准库。"""
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from bisect import bisect_right
+from collections import defaultdict
+from functools import lru_cache
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+local_deps = ROOT/".local-deps"
+default_deps = local_deps if local_deps.is_dir() and not (ROOT/"toolchain").is_dir() else ROOT
+DEPS = Path(os.environ.get("PROOF_AUDIT_DEPS",default_deps)).expanduser().resolve()
+VENDOR = DEPS / "vendor"
+def lean_bin(deps, system, machine):
+    tags=["linux"]
+    if system=="Darwin":
+        # A Python running under Rosetta can launch native arm64 child processes.
+        tags=["darwin_aarch64","darwin"] if machine=="arm64" else ["darwin","darwin_aarch64"]
+    candidates=[deps/"toolchain"/("lean-4.24.0-"+tag)/"bin" for tag in tags]
+    return next((p for p in candidates if (p/"lean").is_file()),candidates[0])
+
+BIN = lean_bin(DEPS,platform.system(),platform.machine())
+ENV = dict(os.environ, PATH=os.pathsep.join(map(str, [BIN, Path.home()/"nodejs-v24/bin", os.environ["PATH"]])))
+ENV.pop("OPENAI_API_KEY", None)
+STATES = {
+    "pass": "已验证 / Verified",
+    "refuted": "原文范围内已证伪 / Refuted under the original assumptions",
+    "gap": "原文依据不足 / Insufficient justification in the source",
+    "open": "本次未能判定 / Undetermined",
+    "blocked": "前置步骤未通过 / Blocked by an unverified prerequisite",
+    "external": "外部引用或猜想 / External result or conjecture",
+    "skipped": "未处理 / Not checked",
+    "counter_only": "译出命题已证伪，原文适用范围待核 / Formalized claim refuted, original scope unconfirmed",
+    "passage_checked": "本段登记步骤均已验证 / All recorded steps in this passage verified",
+    "source_pending": "原文依据待核 / Source justification pending verification",
+    "future": "依赖后文条件 / Relies on a condition introduced later",
+    "translation_pending": "译文对应待核 / Fidelity of the formalization pending verification",
+}
+ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+TACTICS = {"let","push_cast","induction","case","intro","intros","exact","apply","have","calc","simp","simp_all","rw","rfl","omega","decide","norm_num","linarith","nlinarith","ring","ring_nf","field_simp","positivity","push_neg","by_contra","constructor","obtain","rcases","cases","refine","specialize","contradiction","assumption","trivial","done","dsimp","unfold","use","exact_mod_cast","norm_cast","gcongr","filter_upwards","simpa","aesop","left","right"}
+BAD = re.compile(r"\b(sorry\w*|admit|axiom|constant|opaque|unsafe|run_tac|run_cmd|elab\w*|macro\w*|syntax|initialize|set_option|native_decide|implemented_by|import|namespace|theorem|example|by_elab|ofReduceBool|include_str|IO|Lean|System|debug|trace_state)\b|[#@\x60;]|--|/-|-/")
+TACTICS.add("change")  # Lean checks that the replacement target is definitionally equal.
+ID = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+def write(path, txt):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as f:
+        f.write(txt)
+    os.replace(f.name, path)
+
+def save(path, obj):
+    write(path, encode(obj))
+
+def load(path):
+    return json.loads(path.read_text())
+
+def run(args, cwd=None, timeout=90, stdin=None):
+    if args[0] in ("pdftotext","pdfinfo","pdftoppm") and not shutil.which(args[0],path=ENV["PATH"]):
+        bundled = Path.home()/".cache/codex-runtimes/codex-primary-runtime/dependencies/native/poppler/poppler/bin"/args[0]
+        if bundled.is_file() and os.access(bundled,os.X_OK):
+            args=[str(bundled),*args[1:]]
+    try:
+        p = subprocess.run(args, cwd=cwd, env=ENV, input=stdin, stdin=subprocess.DEVNULL if stdin is None else None,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf8", errors="replace", timeout=timeout)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 124, str(e)
+
+def checked(args, cwd=None):
+    code, text = run(args, cwd)
+    if code:
+        raise ValueError(f"外部命令失败 / External command failed ({args[0]})\n"+text[-1000:])
+    return text.strip()
+
+def norm(s):
+    return " ".join(s.split())
+
+def policies():
+    p = VENDOR/"Rethlas/agents/verification"
+    skills = ["verify-sequential-statements","check-referenced-statements","synthesize-verification-report"]
+    return "\n".join((p/f).read_text() for f in ["AGENTS.md"]+[".agents/skills/"+s+"/SKILL.md" for s in skills])
+
+CONTRACT = """按所给 schema 返回当前一项。用 assumptions 记录原条件，note 记录关键限制。
+步骤按原文顺序排列，每步 id 以 ASCII 字母开头，只使用字母、数字和下划线。
+goal 是显式量化、单行的闭合 Lean 类型，无法忠实译出时留空。tactic 只填写 by 后面的战术。
+needs 只列已出现并确实被此步使用的前置步骤，可在正向战术中引用 h_步骤id。
+refs 是该项 deps 的子集，可引用 Dep_结果id.original。counter 须独立证明目标的否定。
+当原文限制为充分大时，反例应覆盖任意阈值，见证的整数性和原条件须体现在锁定目标中。
+只用固定版本实际存在的模块。只导入 Std 时使用 Nat 和 Int。原证明覆盖完整且最后一步类型等于 final 才设 complete=true。
+不许补假设、偷换结论或用其他证法填缺。使用数学库引用时检查原文适用条件。假设尽量保留原文。"""
+
+def schema_value(value, schema, model_output=False):
+    kind=schema["type"]
+    expected={"object":dict,"array":list,"boolean":bool,"string":str,"integer":int}[kind]
+    if type(value) is not expected or ("enum" in schema and value not in schema["enum"]):
+        raise ValueError("模型返回值不符合 "+kind+" 字段约束" +
+            f" / The model output does not meet the constraints for a {kind} field.")
+    if model_output and schema == BILINGUAL_TEXT:
+        # Either version can contain division with spaces, e.g. f(x) / g(x).
+        # Accept the separator preceding English prose, including quoted source terms.
+        bilingual = False
+        for match in re.finditer(" / ",value):
+            chinese = value[:match.start()]
+            english = value[match.end():].strip()
+            prose = re.sub(r'"[^"]*"|“[^”]*”|「[^」]*」|`[^`]*`', "", english)
+            if re.search(r"[\u3400-\u9fff]",chinese) and re.search(r"[A-Za-z]{2,}",prose) and not re.search(r"[\u3400-\u9fff]",prose):
+                bilingual = True
+                break
+        if not bilingual:
+            raise ValueError("说明须提供两种语言 / Supply both versions in the form 中文说明 / English explanation")
+    if kind=="object":
+        if set(value)!=set(schema["properties"]):
+            raise ValueError("模型返回的字段与 schema 不一致"
+                " / The fields returned by the model do not match the schema.")
+        for key,field in schema["properties"].items():
+            schema_value(value[key],field,model_output)
+    elif kind=="array":
+        for entry in value:
+            schema_value(entry,schema["items"],model_output)
+    return value
+
+def validate_step_reviews(item, review):
+    records=review["steps"]
+    ids=[r["id"] for r in records]
+    if len(ids)!=len(set(ids)) or set(ids)!={s["id"] for s in item["steps"]}:
+        raise ValueError("逐步语义核对的 ID 与步骤不一致"
+            " / The IDs in the semantic review do not match the proof step IDs.")
+
+def equation_pages(pages, source_pages):
+    """Look for equation labels at a display margin, excluding inline references."""
+    label=r"\(\d+\.\d+[a-z]?\)"
+    cited=set(re.findall(label, "\n".join(pages[i-1] for i in source_pages)))
+    extra=[]
+    for i,page in enumerate(pages,1):
+        if i in source_pages: continue
+        for line in page.splitlines():
+            left=re.match(r"^\s*("+label+r")(?:\s{2,}|\s*$)",line)
+            right=re.search(r"\s{3,}("+label+r")\s*$",line)
+            if any(m and m[1] in cited for m in (left,right)):
+                extra.append(i)
+                break
+    return extra
+
+MODULE = re.compile(r"(?:Std|Mathlib)(?:\.[A-Za-z][A-Za-z0-9_]*)*\Z")
+
+def check_modules(steps):
+    for mod in {m for s in steps for m in s["imports"]}:
+        if not MODULE.fullmatch(mod):
+            raise ValueError("不支持的导入 / Unsupported import: "+mod)
+        if mod.startswith("Mathlib"):
+            src=(VENDOR/"mathlib").joinpath(*mod.split(".")).with_suffix(".lean")
+            if not src.is_file():
+                root=VENDOR/"mathlib"
+                alternatives=[".".join(p.relative_to(root).with_suffix("").parts)
+                              for p in sorted((root/"Mathlib").rglob(src.name))[:8]]
+                raise ValueError("固定版本不存在模块 / Module absent from the pinned library: "+mod+"。同名候选 / Matches by name: "+", ".join(alternatives))
+
+def expression(value):
+    if not value or "\n" in value or BAD.search(value) or re.search(r"\b(by|where|let_fun)\b",value):
+        raise ValueError("命题超出可审查的纯表达式范围 / The proposition falls outside the supported expression syntax.")
+    return value
+
+def type_errors(steps, folder):
+    """Elaborate anonymous propositions in their actual import environment before review."""
+    errors,groups={},{}
+    for step in steps:
+        if not step["goal"]:
+            continue
+        try:
+            expression(step["goal"])
+            check_modules([step])
+        except ValueError as exc:
+            errors[step["id"]]=str(exc)
+            continue
+        modules=tuple(sorted(set(step["imports"])))
+        groups.setdefault(modules,[]).append(step)
+
+    for modules,group in groups.items():
+        lines=["import "+module for module in modules]+["set_option autoImplicit false"]
+        owners={}
+        for step in group:
+            lines.append("example : Prop := ("+step["goal"]+")")
+            owners[len(lines)]=step["id"]
+        code="\n".join(lines)+"\n"
+        path=folder/(digest(code.encode())+".lean")
+        marker=path.with_suffix(".json")
+        if (marker.is_file() and path.is_file() and path.read_text()==code
+                and path.with_suffix(".log").is_file() and load(marker).get("ok") is True):
+            continue
+        write(path,code)
+        rc,log=run_lean(path,any(m.startswith("Mathlib") for m in modules))
+        write(path.with_suffix(".log"),log)
+        save(marker,{"ok":rc==0})
+        if rc==0: continue
+        diagnostics=list(re.finditer(r"^.*?:(\d+):\d+: error[^\n]*",log,re.M))
+        for match in diagnostics:
+            line=int(match[1])
+            if line not in owners: break
+            errors[owners[line]]=match[0].split(": error",1)[-1].strip()[:800]
+        else:
+            if diagnostics: continue
+        # An import failure or process timeout affects the entire group.
+        for step in group:
+            errors[step["id"]]=log[-1000:] or "Lean 类型检查未返回诊断 / Lean returned no type-checking diagnostic."
+    return errors
+
+STRING = {"type": "string"}
+BILINGUAL_TEXT = {"type": "string", "description":
+    "用简体中文和英文各写一遍同一条具体说明，中间用空格、斜线、空格分隔。"
+    "Use the form 中文说明 / English explanation. Preserve assumptions, uncertainty, formulas and locations in both versions."}
+INTEGER = {"type": "integer"}
+BOOLEAN = {"type": "boolean"}
+
+def array_of(element):
+    return {"type":"array","items":element}
+
+def record(**fields):
+    return {"type":"object","properties":fields,"required":list(fields),"additionalProperties":False}
+
+def choices(*values):
+    return {"type":"string","enum":list(values)}
+
+INVENTORY_SCHEMA=record(items=array_of(record(
+    id=STRING,name=STRING,page=INTEGER,proof_pages=array_of(INTEGER),
+    kind=choices("proof","external"),deps=array_of(STRING))))
+SPAN_SCHEMA=record(start=STRING,end=STRING)
+BASIS_SCHEMA=record(kind=choices("assumption","definition","step","reference"),target=STRING,start=STRING,end=STRING)
+# cut: empty for the whole end line, otherwise the verbatim leading part of the end
+# line where the claim stops (the rest of that line opens the next derivation).
+SOURCE_SCHEMA=record(start=STRING,end=STRING,cut=STRING,basis=array_of(BASIS_SCHEMA),later=array_of(SPAN_SCHEMA))
+# Only the host can classify a grounded, unverified bibliography citation.
+# The schema sent to the model remains the original one.
+PACKET_BASIS_SCHEMA=record(**{**BASIS_SCHEMA["properties"],
+    "kind":choices(*BASIS_SCHEMA["properties"]["kind"]["enum"],"bibliography")})
+PACKET_SOURCE_SCHEMA=record(**{**SOURCE_SCHEMA["properties"],"basis":array_of(PACKET_BASIS_SCHEMA)})
+AT_SOURCE_SCHEMA=record(status=choices("available","pending","gap"),reason=BILINGUAL_TEXT)
+STEP_SCHEMA=record(id=STRING,anchor=STRING,note=BILINGUAL_TEXT,needs=array_of(STRING),refs=array_of(STRING),source=SOURCE_SCHEMA,
+                   library_queries=array_of(STRING),
+                   goal=STRING,tactic=STRING,counter=STRING,imports=array_of(STRING),issue=choices("open","gap"))
+TRANSLATION_SCHEMA=record(anchor=STRING,assumptions=array_of(STRING),note=BILINGUAL_TEXT,final=STRING,
+                          complete=BOOLEAN,steps=array_of(STEP_SCHEMA))
+REVIEW_SCHEMA=record(faithful=BOOLEAN,reason=BILINGUAL_TEXT,steps=array_of(
+    record(id=STRING,faithful=BOOLEAN,reason=BILINGUAL_TEXT,counter_domain=BOOLEAN)))
+FEEDBACK_SCHEMA=record(tactic=STRING)
+PAGE_SCHEMA=record(units=array_of(record(anchor=STRING,lines=array_of(STRING),
+    kind=choices("step","context"),owner=STRING,uses=array_of(STRING),note=BILINGUAL_TEXT)))
+
+# These text signals seed the page reader. It also sees every line and the rendered
+# page, so it can add prose-only derivations and interpret split display equations.
+SIGNALS={
+    "换元":r"\b(?:chang(?:e|ing) (?:the |of )?variables?|substitut\w*|reindex\w*|set(?:ting)?\s+\w+\s*[:=]|put\s+\w+\s*=)",
+    "等式":r"(?<![<>=!])=(?![=>])|[≡≈≃≍]|(?<!\w)∼|\b(?:equal(?:ity|ities|s)?|identity)\b",
+    "不等式":r"[≤≥≪≫<>]|\b(?:inequalit(?:y|ies)|bounded (?:by|above|below))\b",
+    "引用":r"(?i:\b(?:lemma|theorem|proposition|corollary|equation|formula)\s+\d)|\(\d+\.\d+[a-z]?\)|\[\d+(?:[,\s–-]+\d+)*\]|(?i:\b(?:applying|by))\s+[A-Z][a-z]",
+    "范围条件":r"\bonly\b.{0,60}\bcontribut\w*|\bsupported (?:in|on)\b"
+}
+
+BILINGUAL_SIGNALS = {
+    "换元": "换元 / Substitution", "等式": "等式 / Equality",
+    "不等式": "不等式 / Inequality", "引用": "引用 / Reference",
+    "范围条件": "范围条件 / Range condition",
+}
+
+def page_lines(page, number):
+    return {f"P{number}L{k}":norm(line) for k,line in enumerate(page.splitlines(),1) if line.strip()}
+
+def identifier_words(name):
+    split=re.sub(r"(?<=[a-z0-9])(?=[A-Z])"," ",name)
+    return frozenset(re.findall(r"[a-z0-9]+",split.lower()))
+
+@lru_cache(maxsize=1)
+def library_catalog(root):
+    """Index declarations only in mathlib modules with installed interface files."""
+    lib=root/".lake/build/lib/lean"
+    declarations=[]
+    by_word=defaultdict(list)
+    header=re.compile(r"^(?:@\[[^\]]*\]\s*)*(?:(?:noncomputable|protected|nonrec)\s+)*(?:def|lemma|theorem|abbrev)\s+([\w.']+)")
+    for interface in sorted((lib/"Mathlib").rglob("*.olean")):
+        rel=interface.relative_to(lib).with_suffix("")
+        path=(root/rel).with_suffix(".lean")
+        if not path.is_file(): continue
+        module=".".join(rel.parts)
+        for line_no,line in enumerate(path.read_text(encoding="utf-8").splitlines(),1):
+            match=header.match(line)
+            if not match: continue
+            name=match[1]
+            idx=len(declarations)
+            declarations.append((module,name,line_no))
+            for word in identifier_words(name): by_word[word].append(idx)
+    return declarations,by_word
+
+@lru_cache(maxsize=256)
+def library_search(root,query):
+    words=identifier_words(query)
+    if not words or len(words)>10 or len(query)>120: return []
+    declarations,index=library_catalog(root)
+    candidates={i for w in words for i in index.get(w,())}
+    ranked=[]
+    for i in candidates:
+        module,name,line=declarations[i]
+        symbol=identifier_words(name)
+        matched=words & (symbol|identifier_words(module))
+        if len(matched)*2<len(words): continue
+        rank=(name.split(".")[-1].casefold()==query.split(".")[-1].casefold(),len(matched),len(words&symbol),-len(symbol))
+        ranked.append((rank,module,line,name))
+    hits=[]
+    for _,module,line,name in sorted(ranked,key=lambda r:(tuple(-n for n in r[0]),r[1],r[2]))[:3]:
+        lines=(root.joinpath(*module.split(".")).with_suffix(".lean")).read_text().splitlines()
+        signature=[]
+        for part in lines[line-1:line+5]:
+            signature.append(part.split(":=",1)[0].strip())
+            if ":=" in part or part.rstrip().endswith("where"): break
+        hits.append(dict(module=module,line=line,name=name,signature=" ".join(signature)[:520]))
+    return hits
+
+def lookup_unfinished(steps,errors):
+    records={}
+    for step in steps:
+        if step["goal"] and step["tactic"] and step["id"] not in errors: continue
+        hits={}
+        for query in step.get("library_queries",[])[:4]:
+            if query.strip(): hits[query]=library_search(VENDOR/"mathlib",query.strip())
+        if hits: records[step["id"]]=hits
+    return records
+
+def position(key):
+    m=re.fullmatch(r"P([1-9]\d*)L([1-9]\d*)",key)
+    if not m: raise ValueError("无效的 PDF 行号 "+key +
+        " / Invalid PDF line identifier.")
+    return int(m[1]),int(m[2])
+
+class PaperText:
+    def __init__(self,pages):
+        self.lines={}
+        self.search_pages=[]
+        for n,page in enumerate(pages,1):
+            numbered=page_lines(page,n)
+            self.lines.update(numbered)
+            # Offset ranges in whitespace-normalized text retain the original PDF lines.
+            parts=[]
+            offsets=[]
+            offset=0
+            for key,line in numbered.items():
+                parts.append(line)
+                offsets.append((offset,offset+len(line),key))
+                offset+=len(line)+1
+            self.search_pages.append((" ".join(parts),offsets))
+
+    def span(self,start,end,cut=""):
+        if start not in self.lines or end not in self.lines or position(start)>position(end):
+            raise ValueError(f"原文范围无效 {start}–{end}"
+                f" / Invalid source range {start}–{end}.")
+        lines=[]
+        for page in range(position(start)[0],position(end)[0]+1):
+            for _,_,key in self.search_pages[page-1][1]:
+                if position(start)<=position(key)<=position(end): lines.append(self.lines[key])
+        if cut:
+            head,whole=norm(cut),norm(self.lines[end])
+            # A strict prefix ending between words: the claim stops inside the end line.
+            if not head or not whole.startswith(head) or len(head)>=len(whole) or whole[len(head)]!=" ":
+                raise ValueError(f"source.cut 须逐字取 {end} 行首到结论结束处，且在词间断开、短于整行：{cut}"
+                    f" / source.cut must be an exact prefix of {end}, ending at a word boundary before the end of the line.")
+            lines[-1]=head
+        return dict(start=start,end=end,quote=" ".join(lines))
+
+    def locate(self,quote,page=None):
+        quote=norm(quote)
+        if not quote: return None
+        match=None
+        numbers=[page] if page else range(1,len(self.search_pages)+1)
+        for n in numbers:
+            text,offsets=self.search_pages[n-1]
+            i=text.find(quote)
+            if i<0: continue
+            if match or text.find(quote,i+1)>=0: return None
+            keys=[k for a,b,k in offsets if b>i and a<i+len(quote)]
+            match=dict(start=keys[0],end=keys[-1],quote=quote)
+        return match
+
+    def location(self,obj):
+        if "source" in obj:
+            src=obj["source"]
+            return self.span(src["start"],src["end"],src.get("cut",""))
+        if obj.get("anchor"): return self.span(obj["anchor"],obj["anchor"])
+        return self.locate(obj["quote"],obj["page"])
+
+    def basis_span(self,source,basis):
+        cut=source.get("cut","") if basis["end"]==source["end"] else ""
+        return self.span(basis["start"],basis["end"],cut)
+
+    def later_span(self,source,later):
+        # A correction can start immediately after the claim on the same line.
+        loc=self.span(later["start"],later["end"])
+        if later["start"]==source["end"] and source.get("cut"):
+            loc["quote"]=loc["quote"][len(norm(source["cut"])):].lstrip()
+        return loc
+
+    def quote_bounds(self,loc):
+        # Locate legacy excerpts within the physical lines. Offsets are measured
+        # in the same whitespace-normalized text that span() and locate() return.
+        full=self.span(loc["start"],loc["end"])["quote"]
+        offset=full.find(loc["quote"])
+        if offset<0 or full.find(loc["quote"],offset+1)>=0: return None
+        last_line_start=len(full)-len(self.lines[loc["end"]])
+        return ((*position(loc["start"]),offset),
+                (*position(loc["end"]),offset+len(loc["quote"])-last_line_start))
+
+    def relative_to_claim(self,loc,claim):
+        left,right=self.quote_bounds(loc),self.quote_bounds(claim)
+        if left and right:
+            if left[1]<=right[0]: return "available"
+            if left[0]>=right[1]: return "future"
+        return "source_pending"
+
+def within_claim(source,basis):
+    return (basis["kind"] in ("assumption","definition","reference")
+            and position(source["start"])<=position(basis["start"])
+            and position(basis["end"])<=position(source["end"]))
+
+BIBLIOGRAPHY_KEY=r"[A-Za-z][A-Za-z0-9+\-]*?\d{2,4}[a-z]?"
+
+def bibliography_citation(target,quote,inventory):
+    """Match a bibliography key and its optional locator together at the cited site."""
+    identity=lambda value: re.sub(r"[^a-z0-9]","",value.casefold())
+    for item in inventory:
+        name=item.get("name","")
+        label=re.match(RESULT_LABEL+r"(?!\w|\.\d)",name,re.I)
+        if identity(target) in {identity(item["id"]),identity(name),identity(label[0] if label else "")}:
+            return False
+    match=re.fullmatch(rf"({BIBLIOGRAPHY_KEY})(?:_(.+))?",target)
+    if not match: return False
+    key=re.escape(match[1])
+    locator=match[2]
+    if locator:
+        section=re.fullmatch(r"(Lemma|Theorem|Proposition|Corollary|Section)_(\d+(?:_\d+)*)",locator,re.I)
+        page=re.fullmatch(r"p(\d+)",locator,re.I)
+        if section:
+            number=re.escape(section[2].replace("_","."))
+            locator=rf"(?i:{section[1]})\s+{number}(?!\w|\.\d)"
+        elif page:
+            locator=rf"(?i:p\.|page)\s*{page[1]}(?!\w)"
+        else:
+            return False
+        # Examples include “[Key20, Lemma 2.1]” and “Lemma 2.1 of [Key20]”.
+        return bool(re.search(rf"\[\s*{key}\s*,\s*{locator}\s*\]",quote) or
+                    re.search(rf"\b{locator}\s+(?:(?i:of|in)\s+)?\[\s*{key}\s*\]",quote))
+    return any(re.search(rf"(?:^|[,;])\s*{key}\s*(?=$|[,;])",group)
+               for group in re.findall(r"\[([^\[\]]+)\]",quote))
+
+def normalize_bibliography(step,paper,inventory):
+    external=set()
+    src=step["source"]
+    for b in src["basis"]:
+        if b["kind"]=="reference" and bibliography_citation(
+                b["target"],paper.basis_span(src,b)["quote"],inventory):
+            b["kind"]="bibliography"
+            external.add(b["target"])
+    if external:
+        step["refs"]=[ref for ref in step["refs"] if ref not in external]
+
+def claim_bibliography(paper,step,claim,items):
+    """Locate bracketed keys explicitly discussed in the note within this exact claim."""
+    groups=list(re.finditer(r"\[([^\[\]]+)\]",claim["quote"]))
+    if not groups: return
+    src=step["source"]
+    start,end=position(claim["start"]),position(claim["end"])
+    line_ends=[]
+    keys=[]
+    offset=0
+    for page in range(start[0],end[0]+1):
+        for _,_,key in paper.search_pages[page-1][1]:
+            if start<=position(key)<=end:
+                keys.append(key)
+                offset+=len(paper.lines[key])+1
+                line_ends.append(offset)
+    seen=set()
+    previous=0
+    for group in groups:
+        first=keys[bisect_right(line_ends,group.start())]
+        last=keys[bisect_right(line_ends,group.end()-1)]
+        citation_context=claim["quote"][previous:group.end()]
+        previous=group.end()
+        for token in re.split("[,;]",group[1]):
+            key=token.strip()
+            if not re.fullmatch(BIBLIOGRAPHY_KEY,key): continue
+            if not re.search(rf"(?<![\w+\-]){re.escape(key)}(?![\w+\-])",step.get("note",""),re.ASCII): continue
+            if not bibliography_citation(key,group[0],items.values()): continue
+            represented=False
+            for b in src["basis"]:
+                if b["kind"] not in ("reference","bibliography"): continue
+                if not (position(b["start"])<=position(first) and position(last)<=position(b["end"])): continue
+                # A registered theorem cited at the same location already has its own
+                # verification path. A reference to a different work on that line does not.
+                if b["kind"]=="bibliography" and b["target"].split("_")[0]==key:
+                    represented=True
+                    break
+                other=items.get(b["target"],{})
+                label=re.match(RESULT_LABEL+r"(?!\w|\.\d)",other.get("name",""),re.I)
+                if b["kind"]=="reference" and label:
+                    named_key=re.match(rf"({BIBLIOGRAPHY_KEY})(?:_|$)",b["target"])
+                    if named_key and named_key[1].casefold()!=key.casefold(): continue
+                    target=key+"_"+re.sub(r"\W+","_",label[0])
+                    if bibliography_citation(target,citation_context,()) and (
+                            named_key or len(groups)==1 and len(re.split("[,;]",group[1]))<=2):
+                        represented=True
+                        break
+            site=(key,first,last)
+            if not represented and site not in seen:
+                seen.add(site)
+                yield key,paper.basis_span(src,dict(start=first,end=last))
+
+def check_source_fields(step,paper,inventory=()):
+    # Packets written before source.cut existed omit it; that means the whole end line.
+    src=schema_value({"cut":"",**step["source"]},PACKET_SOURCE_SCHEMA)
+    paper.span(src["start"],src["end"],src["cut"])
+    anchor=position(step["anchor"])
+    if not position(src["start"])<=anchor<=position(src["end"]): raise ValueError("结论范围未包含主行 "+step["anchor"] +
+        " / The source range for the claim does not include its primary line.")
+    for b in src["basis"]:
+        paper.span(b["start"],b["end"])
+        if b["kind"]=="bibliography" and not bibliography_citation(
+                b["target"],paper.basis_span(src,b)["quote"],inventory):
+            raise ValueError("未在所列原文位置确认清单外的文献引用 / The cited span does not establish an external bibliography reference: "+b["target"])
+        if b["kind"] in ("assumption","definition") and b["target"]:
+            raise ValueError("假设或定义的 target 须为空"
+                " / The target field must be empty for an assumption or a definition.")
+    for kind,field in (("step","needs"),("reference","refs")):
+        if {b["target"] for b in src["basis"] if b["kind"]==kind}!=set(step.get(field,[])):
+            raise ValueError("依据与 "+field+" 不一致："+step["id"] +
+                f" / The recorded evidence for this step does not match its {field} field.")
+    for b in src["later"]:
+        paper.span(b["start"],b["end"])
+        if position(b["start"])<position(src["end"]) or (b["start"]==src["end"] and not src["cut"]): raise ValueError("后文补充须位于结论之后"
+            " / Supplementary material marked as later must follow the end of the claim.")
+    if "at_source" in step:
+        schema_value(step["at_source"],AT_SOURCE_SCHEMA)
+        if not step["at_source"]["reason"].strip(): raise ValueError("当处复核须说明依据"
+            " / The review must explain what supports this step at its point of use.")
+
+def check_claim_boundary(step,boundaries):
+    """A multiline display may continue up to, but not through, the next claim.
+
+    When the next claim opens mid-line, the range may end on that line with a
+    source.cut prefix; check_source_fields verifies the prefix is strict."""
+    cutoff=position(step["anchor"])
+    end=position(step["source"]["end"])
+    i=bisect_right(boundaries,cutoff)
+    if i<len(boundaries) and boundaries[i]<=end:
+        if boundaries[i]==end and step["source"].get("cut"): return
+        n,k=boundaries[i]
+        raise ValueError(f"{step['anchor']} 的结论范围吞入了后续独立推导 P{n}L{k}，请收窄范围；"
+                         f"若结论在 P{n}L{k} 行中途结束，end 填该行并在 source.cut 逐字写出行首到结论结束处"
+            f" / The claim at {step['anchor']} extends into an independent derivation at P{n}L{k}. Narrow the range. If the claim ends partway through that line, set end to P{n}L{k} and put the exact line prefix in source.cut.")
+
+def names_result(quote,item):
+    name=item.get("name","")
+    label=re.search(r"\b(?:Theorem|Lemma|Corollary|Proposition|Conjecture)\s+\d+(?:\.\d+)*",name,re.I)
+    if label: name=label[0]
+    if not name or name.lower() in {"theorem","lemma","proposition","corollary"}: return False
+    return bool(re.search(r"(?<!\w)"+re.escape(name)+r"(?!\w|\.\d)",quote,re.I))
+
+def local_citations(paper,claim,cutoff,target):
+    # In an old packet only infer a citation from the claim or its contiguous
+    # lead-in. A mention in an unrelated paragraph cannot authorize a forward use.
+    n,k=position(claim["start"])
+    candidates=[claim] if position(claim["end"])<=cutoff else []
+    for line in range(k-1,0,-1):
+        key=f"P{n}L{line}"
+        if key not in paper.lines: break
+        if re.search(r"[.!?□]\s*$",paper.lines[key]): break
+        candidates.append(paper.span(key,key))
+    return [q for q in candidates if names_result(q["quote"],target)]
+
+def source_evidence(paper,item,step,items):
+    claim=paper.location(step)
+    basis=[]
+    issues=[]
+    def flag(status,reason):
+        issues.append({"status":status,"status_label":STATES[status],"reason":reason})
+    if not claim: flag("source_pending","原文摘录无法唯一定位 / The source excerpt could not be located unambiguously: "+step["quote"])
+    src=step.get("source")
+    cutoff=position(step["anchor"]) if step.get("anchor") else position(claim["start"]) if claim else None
+    review=step.get("at_source",{})
+    # An earlier version sent the WHOLE anchor line as context even when a cut
+    # ended the claim on that very line. Its old approval cannot certify this prefix.
+    stale_cut=bool(src and src.get("cut") and src["end"]==step.get("anchor")
+                   and step.get("at_source_cut")!=norm(src["cut"]))
+    if stale_cut:
+        flag("source_pending","同行截断后的原文尚未独立复核。 / The review has not been verified against the truncated source line.")
+    def add(kind,target,loc,inline=False):
+        entry=dict(kind=kind,target=target,location=loc,timing="available")
+        basis.append(entry)
+        if loc is None:
+            entry["timing"]="source_pending"
+            flag("source_pending","依据无法唯一定位 / The cited evidence could not be located unambiguously: "+(target or kind))
+        elif inline and (position(loc["end"])>cutoff or (src.get("cut") and loc["end"]==src["end"])) and review.get("status")!="available":
+            entry["timing"]="source_pending"
+            flag("source_pending",f"{loc['end']} · 同一句内的依据是否适用仍待核。 / The applicability of this inline premise still needs verification.")
+        elif cutoff and position(loc["end"])>cutoff and not inline:
+            entry["timing"]="future"
+            flag("future",f"{claim['start']} 使用了后文 {loc['start']}–{loc['end']} 的依据。 / "
+                 f"The claim at {claim['start']} relies on later material at {loc['start']}–{loc['end']}.")
+        elif cutoff and position(loc["end"])==cutoff and (not src or kind=="step_target"):
+            timing=paper.relative_to_claim(loc,claim)
+            entry["timing"]=timing
+            if timing!="available":
+                reason=("同行引文出现在主张之后。 / This excerpt appears after the claim on the same line."
+                        if timing=="future" else
+                        "同行引文与主张的位置重叠，先后关系待核。 / The excerpt overlaps the claim on the same line. Its priority is unconfirmed.")
+                flag(timing,f"{loc['end']} · {reason}")
+        elif stale_cut and loc["end"]==src["end"]:
+            entry["timing"]="source_pending"
+        elif cutoff is None: entry["timing"]="source_pending"
+    def bibliography(target,loc,inline):
+        add("bibliography",target,loc,inline)
+        basis[-1]["timing"]="source_pending"
+        flag("source_pending",f"{target} · 当处引用的外部文献尚未独立核验。 / The external source cited here has not been independently verified.")
+    if src:
+        for b in src["basis"]:
+            loc=paper.basis_span(src,b)
+            if b["kind"]=="bibliography":
+                inline=position(src["start"])<=position(b["start"]) and position(b["end"])<=position(src["end"])
+                bibliography(b["target"],loc,inline)
+            else:
+                add(b["kind"],b["target"],loc,within_claim(src,b))
+        for key,site in claim_bibliography(paper,step,claim,items):
+            bibliography(key,site,True)
+    else:
+        for assumption in item["assumptions"]:
+            add("assumption",assumption,paper.locate(assumption))
+    local={s["id"]:s for s in item["steps"]}
+    for dep in step.get("needs",[]):
+        loc=paper.location(local[dep])
+        add("step_target",dep,loc)
+    for dep in step.get("refs",[]):
+        other=items[dep]
+        target=paper.location(other)
+        sites=[b["location"] for b in basis if b["kind"]=="reference" and b["target"]==dep and b["timing"]=="available"]
+        if not src and claim: sites=local_citations(paper,claim,cutoff,other)
+        cited=dict(kind="reference_target",target=dep,location=target)
+        basis.append(cited)
+        if not target: flag("source_pending","所引结果的陈述位置待核 / The location of the cited statement still needs verification: "+dep)
+        proofs=[paper.location(s) for s in other.get("steps",[])]
+        unavailable=[]
+        for q in [target,*proofs]:
+            if not q or not cutoff or position(q["end"])<cutoff: continue
+            timing=paper.relative_to_claim(q,claim) if position(q["end"])==cutoff else "future"
+            if timing!="available":
+                unavailable.append((timing,q))
+                if q is target: cited["timing"]=timing
+        if unavailable:
+            explicit=[q for q in sites if q and names_result(q["quote"],other)]
+            if src and explicit and (stale_cut or review.get("status")!="available"):
+                explicit=[q for q in explicit if q in local_citations(paper,claim,cutoff,other)]
+            if explicit: basis.append(dict(kind="forward_citation",target=dep,location=explicit[0]))
+            else:
+                timing,q=next(((t,q) for t,q in unavailable if t=="future"),unavailable[0])
+                if timing=="future":
+                    flag(timing,f"{claim['start']} 使用后文 {q['end']} 的 {dep}，当处未定位到明确引用。 / "
+                         f"The claim at {claim['start']} relies on {dep} at {q['end']}. No explicit citation was found at the point of use.")
+                else:
+                    flag(timing,f"{dep} 与使用处的引文重叠，无法确认先后或提前引用。 / "
+                         f"The excerpt for {dep} overlaps its point of use. Prior availability or an explicit forward citation could not be established.")
+    if review and not stale_cut and review["status"]!="available":
+        flag("gap" if review["status"]=="gap" else "source_pending",review["reason"])
+    statuses={i["status"] for i in issues}
+    state=next((s for s in ("future","gap","source_pending") if s in statuses),"available")
+    label="当处可用 / Available at the point of use" if state=="available" else STATES[state]
+    return dict(status=state,status_label=label,claim=claim,basis=basis,issues=issues,cut_review_pending=stale_cut,
+                later=[paper.later_span(src,b) for b in src["later"]] if src else [])
+
+def page_inventory(pages):
+    inventory=[]
+    for n,page in enumerate(pages,1):
+        entries={}
+        for k,raw in enumerate(page.splitlines(),1):
+            key=f"P{n}L{k}"
+            line=norm(raw)
+            # A display's own label at the margin does not cite another result.
+            body=re.sub(r"^\s*\(\d+\.\d+[a-z]?\)(?:\s{2,}|$)|\s{3,}\(\d+\.\d+[a-z]?\)\s*$","",raw)
+            kinds=[k for k,pattern in SIGNALS.items() if re.search(pattern,body if k=="引用" else line,re.I if k!="引用" else 0)]
+            if kinds: entries[key]=kinds
+        inventory.append(entries)
+    return inventory
+
+def page_image(out,pdf,n):
+    prefix=out/f"page-{n}"
+    png=prefix.with_suffix(".png")
+    if not png.is_file():
+        checked(["pdftoppm","-f",str(n),"-l",str(n),"-singlefile","-scale-to","1250","-png",str(pdf),str(prefix)])
+    return png
+
+def validate_page(units, lines, seeds, owners, results):
+    seen=set()
+    for u in units:
+        keys=set(u["lines"])
+        if u["anchor"] not in keys or len(keys)!=len(u["lines"]) or keys-set(lines) or keys & seen:
+            raise ValueError("页内推导的行号重复、缺失或越界："+u["anchor"] +
+                " / A line reference in this page entry is duplicated, missing, or out of range.")
+        marked=keys & set(seeds)
+        if marked and marked!={u["anchor"]}:
+            raise ValueError("每条候选行须有自己的主定位，不能用邻行覆盖："+", ".join(sorted(marked)) +
+                " / Each candidate line needs its own primary anchor. A neighboring line cannot cover it.")
+        if not u["note"].strip():
+            raise ValueError("登记理由 note 为空："+u["anchor"] +
+                " / The note explaining this entry is empty.")
+        if u["owner"] and u["owner"] not in owners:
+            raise ValueError(f"{u['anchor']} 的 owner 须为空或已登记的证明 ID，收到 {u['owner']}"
+                f" / The owner at {u['anchor']} must be empty or the ID of a registered proof.")
+        if u["kind"]=="context" and u["uses"]:
+            raise ValueError("上下文可以注明所属证明，但 uses 须为空："+u["anchor"] +
+                " / A context entry may name its owning proof, but its uses field must be empty.")
+        if set(u["uses"])-results or u["owner"] in u["uses"]:
+            raise ValueError("推导引用了未登记或不适用的依赖："+u["anchor"] +
+                " / This derivation cites an unregistered or inapplicable dependency.")
+        seen.update(keys)
+    if set(seeds)-seen:
+        raise ValueError("未逐项处理的候选行："+", ".join(sorted(set(seeds)-seen)) +
+            " / These candidate lines were not reviewed individually.")
+
+def read_pages(out,pages,pdf,inv,seeds):
+    owners={e["id"] for e in inv if e["kind"]=="proof"}
+    results={e["id"] for e in inv}
+    index=[{k:e[k] for k in ("id","name","page","proof_pages","kind")} for e in inv]
+    reviewed=[]
+    for n,page in enumerate(pages,1):
+        lines=page_lines(page,n)
+        if not lines: raise ValueError(f"PDF 第 {n} 页没有可定位文本，请核对页图并补充文本层"
+            f" / PDF page {n} contains no text that can be located by line. Check the page image and supply a text layer.")
+        before=pages[n-2].splitlines()[-8:] if n>1 else []
+        after=pages[n].splitlines()[:8] if n<len(pages) else []
+        prompt=("逐行阅读本页和附图，登记每个换元、等式、不等式、引用及纯文字推导，包括编号证明之间的段落。"
+                "每个候选行单列并作为 anchor。lines 可加入属于同一步的非候选邻行。"
+                "跨行公式结合页图解释，纯排版延续可标为 context 并指明所续的行号。后文补充的定义另列。"
+                "还要补充未被提示的推导。"
+                "同一行含多个推导时在 note 逐一列出供下游拆步。step 用于需要审查的主张，"
+                "context 仅用于页眉、纯记号等并解释理由。"
+                "owner 只在原文可归入给定证明时填其 id；独立论证留空。uses 只填本步实际使用的清单内前置结果，"
+                "公式号和文献编号写在 note 中。检查换元分支、范围和引用条件。note 按 schema 给出中英双语。\n"
+                +"结果清单\n"+encode(index)+"\n相邻页边界，仅供理解跨页公式\n"+encode([before,after])+"\n候选行\n"+encode(seeds[n-1])+"\n本页\n"
+                +"\n".join(f"{k} {v}" for k,v in lines.items()))
+        for attempt in range(3):
+            try:
+                units=model_response(prompt,out/f"scan-{n}-{attempt}.raw",PAGE_SCHEMA,[page_image(out,pdf,n)])["units"]
+                # Some replies list only the neighboring lines alongside the explicit anchor.
+                for unit in units:
+                    anchor = unit["anchor"]
+                    refs = unit["lines"]
+                    if anchor in lines and anchor not in refs and all(key in lines for key in refs):
+                        unit["lines"] = sorted([*refs, anchor], key=position)
+                validate_page(units,lines,seeds[n-1],owners,results)
+                route_units(inv,reviewed+[units])
+                reviewed.append(units)
+                break
+            except ValueError as exc:
+                if attempt==2: raise
+                prompt+="\n请修正登记。"+str(exc)
+    return reviewed
+
+class ModelCallError(OSError):
+    """A single call or its model receipt could not be verified."""
+
+class APIConfigurationError(OSError):
+    """A request cannot proceed until the API configuration or limits change."""
+
+RESPONSES_URL = "https://api.openai.com/v1/responses"
+DEFAULT_MODEL = "gpt-6.2-sol"
+KEYCHAIN_SERVICE = "Proof Auditor OpenAI API"
+
+def configured_api_key():
+    key = os.environ.get("OPENAI_API_KEY")
+    if key is None and sys.platform == "darwin":
+        item = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", str(ROOT), "-w"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=ENV,
+        )
+        if item.returncode == 0:
+            try:
+                key = item.stdout.decode("ascii")
+            except UnicodeDecodeError:
+                raise APIConfigurationError("钥匙串中的密钥格式无效 / Invalid API key in Keychain.") from None
+    key = (key or "").strip()
+    if not re.fullmatch(r"[!-~]+", key):
+        raise APIConfigurationError("未获得有效的 API 密钥。请设置 OPENAI_API_KEY，或在 macOS 用 ./proof-audit set-key 保存密钥。"
+                                    " / Set OPENAI_API_KEY or use ./proof-audit set-key on macOS.")
+    return key
+
+def configured_model():
+    model=os.environ.get("PROOF_AUDIT_MODEL",DEFAULT_MODEL)
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}",model)
+            or model.startswith("sk-") or model==os.environ.get("OPENAI_API_KEY")):
+        raise APIConfigurationError("PROOF_AUDIT_MODEL 需要有效的模型名称 / Set PROOF_AUDIT_MODEL to a valid model ID.")
+    return model
+
+class NoAPIRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        return None
+
+def request_openai(payload,api_key):
+    request=urllib.request.Request(RESPONSES_URL,method="POST",
+        data=json.dumps(payload,ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type":"application/json","Authorization":"Bearer "+api_key})
+    try:
+        with urllib.request.build_opener(NoAPIRedirect()).open(request,timeout=15*60) as response:
+            receipt=response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        status=exc.code
+        exc.close()
+        # Error bodies can echo credentials, input text or organization details.
+        if status in (401,403):
+            raise APIConfigurationError(f"OpenAI API 身份验证或权限失败（HTTP {status}）。请检查密钥和项目权限。 / Check the API key and project permissions.") from None
+        if status in (402,429):
+            raise APIConfigurationError(f"OpenAI API 返回额度或速率限制（HTTP {status}）。请检查 API 余额和限额后续跑。 / Check API billing and rate limits before resuming.") from None
+        if 300<=status<500 and status not in (408,409):
+            raise APIConfigurationError(f"OpenAI API 未接受请求（HTTP {status}）。请检查模型权限和请求配置。 / Check model access and request configuration.") from None
+        raise ModelCallError(f"OpenAI 模型调用失败（HTTP {status}） / The OpenAI model request failed.") from None
+    except (OSError,http.client.HTTPException,UnicodeError):
+        raise ModelCallError("模型调用失败：OpenAI API 连接中断或响应无法读取。 / The OpenAI API connection failed or its response could not be read.") from None
+    if api_key in receipt:
+        raise APIConfigurationError("API 回执包含凭据，已拒绝保存。 / The API receipt contained a credential and could not be stored.")
+    return receipt
+
+def response_output_text(receipt):
+    """Extract one completed assistant answer; a tool item invalidates the whole response."""
+    try:
+        response=json.loads(receipt)
+    except (ValueError,TypeError):
+        raise ModelCallError("OpenAI API 回执不是有效 JSON / The API receipt is not valid JSON.") from None
+    if (not isinstance(response,dict) or response.get("object")!="response" or
+            not isinstance(response.get("id"),str) or not response["id"] or
+            not isinstance(response.get("model"),str) or not response["model"]):
+        raise ModelCallError("无法确认 OpenAI Responses API 回执 / The response object could not be verified.")
+    error=response.get("error")
+    if isinstance(error,dict) and error.get("code") in (
+            "insufficient_quota","rate_limit_exceeded","usage_limit_reached","invalid_api_key","model_not_found"):
+        raise APIConfigurationError("OpenAI API 报告凭据、模型权限或可用额度限制。 / Check credentials, model access and available API quota.")
+    if response.get("status")!="completed" or error is not None or response.get("incomplete_details") is not None:
+        raise ModelCallError("OpenAI API 响应未完成或包含错误 / The API response was incomplete or reported an error.")
+    output=response.get("output")
+    if not isinstance(output,list):
+        raise ModelCallError("模型回执缺少输出列表 / The API receipt has no output list.")
+    answer=None
+    for item in output:
+        kind=item.get("type") if isinstance(item,dict) else None
+        if kind=="reasoning" and item.get("status") in (None,"completed"):
+            continue
+        if kind!="message" or item.get("role")!="assistant" or item.get("status")!="completed" or answer is not None:
+            raise ModelCallError("模型回执包含工具调用、未完成或非预期的输出 / The API returned a tool call, unfinished item or unexpected output.")
+        parts=item.get("content")
+        if not isinstance(parts,list) or not parts:
+            raise ModelCallError("模型消息没有正文 / The assistant message has no content.")
+        text=[]
+        for part in parts:
+            if not isinstance(part,dict) or part.get("type")!="output_text" or not isinstance(part.get("text"),str):
+                raise ModelCallError("模型拒绝回答或返回了非文本内容 / The model refused or returned non-text content.")
+            text.append(part["text"])
+        answer="".join(text)
+    if not answer or not answer.strip():
+        raise ModelCallError("模型回执缺少已完成的回答 / The API receipt does not contain a completed answer.")
+    return answer
+
+def structured_answer(answer,schema):
+    try:
+        value=json.loads(answer)
+    except ValueError:
+        raise ValueError("模型回答不是有效 JSON / The model answer is not valid JSON.") from None
+    return schema_value(value,schema,model_output=True)
+
+def model_response(prompt,out,schema,images=()):
+    prompt="本次审查只使用本消息和附图。禁止调用工具读取其他文件、历史聊天或参考答案。\n"+prompt
+    image_data=[p.read_bytes() for p in images]
+    legacy_key=digest((prompt+encode(schema)+encode([digest(data) for data in image_data])).encode())
+    model=configured_model()
+    api_out=out.parent/"api-responses"/model/out.name
+    log=api_out.with_suffix(".log")
+    memo=api_out.with_suffix(".memo.json")
+    identity={"provider":"openai-responses","model":model,"reasoning_effort":"medium","key":legacy_key}
+    if api_out.is_file() and log.is_file() and memo.is_file():
+        cached=load(memo)
+        if cached==dict(identity,raw=digest(api_out.read_bytes()),receipt=digest(log.read_bytes())):
+            answer=response_output_text(log.read_text())
+            if answer!=api_out.read_bytes().decode("utf-8"):
+                raise ModelCallError("API 回执和已存回答不一致 / The cached answer does not match its API receipt.")
+            return structured_answer(answer,schema)
+    # Older runs kept Codex CLI stdout and hashes beside the raw response.
+    legacy_log=out.with_suffix(".log")
+    legacy_memo=out.with_suffix(".memo.json")
+    if out.is_file() and legacy_log.is_file() and legacy_memo.is_file():
+        cached=load(legacy_memo)
+        if cached=={"key":legacy_key,"raw":digest(out.read_bytes()),"events":digest(legacy_log.read_bytes())}:
+            verify_model_events(legacy_log.read_text())
+            return schema_value(load(out),schema,model_output=True)
+    api_key=configured_api_key()
+    content=[{"type":"input_text","text":prompt}]
+    for data in image_data:
+        content.append({"type":"input_image","image_url":"data:image/png;base64,"+base64.b64encode(data).decode("ascii")})
+    payload={"model":model,"input":[{"role":"user","content":content}],
+             "reasoning":{"effort":"medium"},"store":False,"tools":[],
+             "text":{"format":{"type":"json_schema","name":"proof_audit","strict":True,"schema":schema}}}
+    save(api_out.with_suffix(".schema.json"),schema)
+    receipt=request_openai(payload,api_key)
+    write(log,receipt)
+    answer=response_output_text(receipt)
+    write(api_out,answer)
+    # Preserve even a schema-invalid answer so a resume reproduces the correction prompt.
+    save(memo,dict(identity,raw=digest(api_out.read_bytes()),receipt=digest(log.read_bytes())))
+    return structured_answer(answer,schema)
+
+def verify_model_events(log):
+    completed=False
+    message=False
+    for line in log.splitlines():
+        if not line.lstrip().startswith("{"): continue
+        event=json.loads(line)
+        kind=event.get("type")
+        if kind in ("item.started","item.updated","item.completed"):
+            item=event.get("item",{}).get("type")
+            if item not in ("agent_message","reasoning"):
+                raise ModelCallError("生成调用出现额外工具或未知项目，不能用于独立审查："+str(item) +
+                    " / The model call included an additional tool or unknown item and cannot be used for independent review.")
+            message|=kind=="item.completed" and item=="agent_message"
+        elif kind=="turn.completed": completed=True
+        elif kind not in ("thread.started","turn.started"):
+            raise ModelCallError("无法核实生成调用的事件："+str(kind) +
+                " / This event from the model call could not be verified.")
+    if not (completed and message): raise ModelCallError("生成调用缺少可核对的完成事件"
+        " / The model call lacks a verifiable completion record.")
+
+def route_units(inv,reviewed):
+    """Keep unowned derivations as page passages outside the theorem denominator."""
+    records=[dict(e,deps=list(e["deps"])) for e in inv]
+    by_id={e["id"]:e for e in records}
+    required={e["id"]:[] for e in inv}
+    for n,units in enumerate(reviewed,1):
+        passage=f"passage_p{n}"
+        while passage in required: passage+="_"
+        for unit in units:
+            if unit["kind"]!="step": continue
+            owner=unit["owner"] or passage
+            if owner not in required:
+                records.append(dict(id=owner,name=f"第 {n} 页独立推导 / Independent derivation on page {n}",page=n,proof_pages=[n],kind="passage",deps=[]))
+                by_id[owner]=records[-1]
+                required[owner]=[]
+            for dep in unit["uses"]:
+                if dep not in by_id[owner]["deps"]: by_id[owner]["deps"].append(dep)
+            required[owner].append(unit)
+    topo(records,"deps")
+    return records,required
+
+def require_anchors(item,units):
+    missing={u["anchor"] for u in units}-{s.get("anchor") for s in item["steps"]}
+    if missing:
+        raise ValueError("已登记推导缺少审查步骤，无法形式化也须保留："+", ".join(sorted(missing)) +
+            " / These registered derivations have no corresponding review step. Retain them even if they cannot be formalized.")
+    for u in units:
+        refs={r for s in item["steps"] if s.get("anchor")==u["anchor"] for r in s.get("refs",[])}
+        if set(u["uses"])-refs:
+            raise ValueError("步骤 refs 遗漏了逐页核对时登记的引用："+u["anchor"] +
+                " / The refs field omits a reference recorded during page review.")
+
+def review_at_source(paper,item,s,out):
+    src=s["source"]
+    check_claim_boundary(s,sorted(position(other["anchor"]) for other in item["steps"]))
+    cutoff=position(s["anchor"])
+    page,line=cutoff
+    # The reviewer gets the original claim, not the drafter's interpretation, the
+    # retrospective report, or a page image showing the rest of the proof.
+    context=[(k,norm(src["cut"]) if k==src["end"] and src.get("cut") else v) for k,v in paper.lines.items()
+             if (page,max(1,line-12))<=position(k)<=cutoff]
+    available=[]
+    by_id={step["id"]:step for step in item["steps"]}
+    for b in src["basis"]:
+        if b["kind"]=="bibliography": continue
+        inline=within_claim(src,b)
+        if position(b["end"])>cutoff and not inline: continue
+        if b["kind"]=="step":
+            dep=by_id[b["target"]]
+            if position(paper.location(dep)["end"])>=cutoff: continue
+        available.append(dict(kind=b["kind"],target=b["target"],**paper.basis_span(src,b)))
+    payload=dict(claim=paper.location(s),context=context,basis=available,goal=s["goal"])
+    prompt=("只以刚到达此推导时的原文判断前提可用性。检查结论范围只包含同一主张，逐一核对锁定目标的假设、"
+            "定义和量词；若缺少依据、用到了其他证明的条件，或把主张本身用作前提，不能判 available。"
+            "引用须明确适用于本步，引用结果另由宿主核验。能确定缺少原文条件填 gap；文本、公式或位置不清填 pending。"
+            "此处判断依据是否齐备，独立反例另审。reason 按 schema 给出中英双语。\n"+encode(payload))
+    for attempt in range(3):
+        name=f"{item['id']}-{s['id']}-at-source"+(f"-{attempt}" if attempt else "")
+        try:
+            review=model_response(prompt,out/(name+".raw"),AT_SOURCE_SCHEMA)
+            if not review["reason"].strip(): raise ValueError("需说明当处依据"
+                " / Explain what evidence was available at this point in the source.")
+            if src.get("cut") and src["end"]==s["anchor"]:
+                s["at_source_cut"]=norm(src["cut"])
+            return review
+        except ValueError as exc:
+            if attempt==2: raise
+            prompt+="\n修正返回格式并给出原文理由。"+str(exc)
+
+RESULT_LABEL=r"(?:Theorem|Lemma|Corollary|Proposition|Conjecture)\s+\d+(?:\.\d+)*"
+
+def inventory_locations(pages):
+    headings=defaultdict(list)
+    proofs=defaultdict(list)
+    heading=re.compile(r"^("+RESULT_LABEL+r")(?:\.(?=\s|$)|\s+\()",re.I)
+    named_proof=re.compile(r"^Proof of (?:the )?("+RESULT_LABEL+r")(?:\.(?=\s|$)|\s*[:(]|$)",re.I)
+    for n,page in enumerate(pages,1):
+        previous=""
+        statement=None
+        paragraph_ended=False
+        for k,line in enumerate(page.splitlines(),1):
+            line=norm(line)
+            key=f"P{n}L{k}"
+            match=heading.match(line)
+            # A wrapped citation can look like a heading at the start of a line.
+            if match and not re.search(r"\b(?:by|see|from|of|using|apply|applying)\s*$",previous,re.I):
+                statement=match[1].casefold()
+                headings[statement].append(key)
+                paragraph_ended=False
+            elif statement and re.match(r"^Proof\.(?=\s|$)",line,re.I):
+                proofs[statement].append(key)
+                statement=None
+            elif not line:
+                paragraph_ended=True
+            elif paragraph_ended or re.match(r"^(?:Remark|Example|Definition|Claim|Proof|Appendix)\b|^\d+(?:\.\d+)*\.\s+",line,re.I) or "□" in line:
+                statement=None
+            proof=named_proof.match(line)
+            if proof: proofs[proof[1].casefold()].append(key)
+            previous=line
+    return headings,proofs
+
+def check_inventory(items,locations_by_label):
+    headings,proofs=locations_by_label
+    by_label=defaultdict(list)
+    title=re.compile(RESULT_LABEL+r"(?!\w|\.\d)",re.I)
+    for item in items:
+        label=title.match(norm(item["name"])) or title.match(norm(item.get("quote","")))
+        if label: by_label[label[0].casefold()].append(item)
+    missing=[f"{label}，声明见 {', '.join(locations)}" for label,locations in headings.items() if not by_label[label]]
+    if missing: raise ValueError("全文清单缺少 "+"；".join(missing) +
+        " / The inventory is missing the listed results. Each entry gives the location of its statement.")
+    for label,locations in headings.items():
+        matches=by_label[label]
+        places=", ".join(locations)
+        if len(matches)>len(locations): raise ValueError(f"全文清单重复收录 {label}，声明见 {places}"
+            f" / The inventory lists {label} more than once. Its statement is at {places}.")
+        seen=set()
+        for item in matches:
+            possible=[key for key in locations if position(key)[0]==item["page"]]
+            anchor=item.get("anchor")
+            if not possible or (anchor and (anchor not in possible or anchor in seen)):
+                raise ValueError(f"{label} 的声明定位不符，原文见 {places}"
+                    f" / The location recorded for {label} does not match its statement at {places}.")
+            if anchor: seen.add(anchor)
+        if len(matches)==1:
+            item=matches[0]
+            for key in proofs.get(label,[]):
+                if item["kind"]!="proof" or position(key)[0] not in [item["page"],*item["proof_pages"]]:
+                    raise ValueError(f"{key} 明确给出 {label} 的证明，须收录该证明页"
+                        f" / The source explicitly gives a proof of {label} at {key}. Include that page in the inventory.")
+
+def propose(out,pages,pdf,sha,seeds,keep_going=False):
+    paper=PaperText(pages)
+    locations_by_label=inventory_locations(pages)
+    fulltext="\n".join(f"===PDF {i}===\n{x}" for i,x in enumerate(pages,1))
+    inv_prompt=("请只根据随附PDF生成完整的编号结果清单。id 用英文字母开头，只允许 ASCII 字母数字下划线；name 要保留原英文类型与编号。"
+                "page 为陈述的物理页，proof_pages 包括后置、陈述前及跨页证明。kind 为 proof 或 external（外引或猜想）。"
+                "全文确无编号结果时返回空清单，散落推导由后续逐页审查收录。"
+                "deps 只列清单内的其他 id，不列参考文献、公式、自身，不引入循环。"
+                "以下位置由本次 PDF 文字层提取，请逐项核对，补录其他结果和证明页。\n"
+                +encode(dict(声明=locations_by_label[0],证明开头=locations_by_label[1]))+"\n"+fulltext)
+    for attempt in range(3):
+        try:
+            inv=model_response(inv_prompt,out/f"inventory-{attempt}.raw",INVENTORY_SCHEMA)["items"]
+            check_inventory(inv,locations_by_label)
+            topo(inv,"deps")
+            if any(not 1<=n<=len(pages) for e in inv for n in [e["page"]]+e["proof_pages"]): raise ValueError("页码越界"
+                " / A page number is out of range.")
+            break
+        except ValueError as exc:
+            if attempt==2: raise
+            inv_prompt+="\n上一轮清单的结构检查未通过，请修正。"+str(exc)
+    save(out/"inventory.json",inv)
+    reviewed=read_pages(out,pages,pdf,inv,seeds)
+    registered_anchors={position(u["anchor"]) for page in reviewed for u in page if u["kind"]=="step"}
+    save(out/"page-review.json",reviewed)
+    entries,required=route_units(inv,reviewed)
+    if not entries: raise ValueError("逐页审读未登记任何结果或独立推导，见 page-review.json"
+        " / The page review recorded no results or independent derivations. See page-review.json.")
+    rules=policies()
+    def prepare(j,e):
+        print(f"生成 / Preparing {j+1}/{len(entries)} {e['name']}",flush=True)
+        assigned=required[e["id"]]
+        assigned_pages={int(u["anchor"][1:].split("L")[0]) for u in assigned}
+        ids=sorted(set([e["page"]]+e["proof_pages"]) | assigned_pages)
+        anchors={}
+        images=[]
+        context_pages = set(equation_pages(pages, ids))
+        primary_text="\n".join(pages[n-1] for n in ids)
+        for other in inv:
+            label=re.search(r"\b(?:Lemma|Theorem|Proposition|Corollary|Conjecture)\s+\d+(?:\.\d+)+\b",other["name"],re.I)
+            if other["id"] in e["deps"] or (label and re.search(re.escape(label[0])+r"(?!\d|\.\d)",primary_text,re.I)):
+                context_pages.add(other["page"])
+        context_pages=sorted(context_pages-set(ids))
+        for n in ids + context_pages:
+            for k,line in enumerate(pages[n-1].splitlines(),1):
+                if line.strip(): anchors[f"P{n}L{k}"]=(n,norm(line))
+            images.append(page_image(out,pdf,n))
+        text="\n".join(f"{k} {s}" for k,(_,s) in anchors.items())
+        prompt=(rules+"\n本次运行逐页审查公开论文，仅使用给出的原文、页图和清单。由宿主保存记录。无从核验的外引注明待核。\n"+CONTRACT+
+                "\n宿主已固定 id/name/page/kind/deps，这些字段无需返回。anchor 请直接填实际行号，如 P5L21，宿主会逐字取出原文，"
+                "声明的 anchor 必须在陈述页且指向当前正式陈述。各步骤的 anchor 指向该处推导。"
+                "source.start/end 是结论的最小原文范围。结论若在某行中途结束、该行其余部分开始下一条独立推导，"
+                "end 填该行，source.cut 逐字写出该行从行首到结论结束处（在词间断开，不含下一推导），否则 cut 留空。source.basis 逐一登记本步所有假设和定义"
+                "（kind=assumption/definition，target 留空）、前置步骤和引用（kind=step/reference，target 填对应 id）。"
+                "每条注明原文 start/end；引用填作者调用它的原句位置。依据在后文也须如实登记。"
+                "source.later 另列后文修正的行段，不能当作正向依据。若修正从带 cut 的行中途开始，"
+                "later.start 可填该行，程序将只保留 cut 之后的文字作为后文补充。"
+                "对有原文论证的条目逐步拆解，保留无法翻译的步骤。每个可翻译步骤给出单行完整闭合 Lean 类型以及 by 后的逐行战术。"
+                "只对能忠实证明其否定的步骤填 counter。变量须显式绑定；无法闭合原命题时 complete=false。"
+                "imports 精确到 Std 或 Mathlib 子模块。避免把已知结论本身当作新增假设。"
+                "若缺少合适的库声明，library_queries 提供最多四个简短英文数学概念或 Lean 标识符片段；已有证明填空数组。"
+                "非正式化步骤保留说明，goal/tactic 用空串。needs 是同一证明内之前的步骤，refs 是本项 deps 的子集。"
+                "纯外引/猜想可用空 steps，勿伪造证明。所有 note 按 schema 给出中英双语。给出所需内容即可。\n全文清单："+
+                encode(inv)+"\n本项："+encode(e)+"\n逐页登记分配到本项的推导（每个 anchor 至少对应一个步骤；"
+                "独立段落用该段首个推导作为声明，final 留空且 complete=false）。\n"+encode(assigned)
+                +"\n仅供核对引用的额外页："+encode(context_pages)+"\n有编号的原文行\n"+text)
+        searched=False
+        valid_before_search = None
+        attempts = 4 if keep_going else 3
+        for attempt in range(attempts):
+            raw = None
+            try:
+                raw=model_response(prompt,out/f"{e['id']}-proposal-{attempt}.raw",TRANSLATION_SCHEMA,images)
+                item={**e,**raw,"context_pages":context_pages,"steps":[dict(s) for s in raw["steps"]]}
+                for rec in [item]+item["steps"]:
+                    a=rec["anchor"]
+                    if a not in anchors: raise ValueError("不存在的行号 "+a +
+                        " / This line identifier does not exist.")
+                    rec["page"],rec["quote"]=anchors[a]
+                    if rec["page"] not in ids: raise ValueError("定位指向引用公式页，应标出此处原证明所在行"
+                        " / The anchor points to the page of a referenced formula. Use the line of the original proof where the formula is invoked.")
+                if item["page"]!=e["page"]: raise ValueError("声明指向了错误页面"
+                    " / The statement points to the wrong page.")
+                if e["kind"]!="passage":
+                    check_inventory([item if row["id"]==e["id"] else row for row in inv],locations_by_label)
+                if e["kind"]=="proof" and not item["steps"]: raise ValueError("原文有论证，步骤为空"
+                    " / The source contains an argument, but no proof steps were supplied.")
+                require_anchors(item,assigned)
+                boundaries=sorted(registered_anchors|{position(s["anchor"]) for s in item["steps"]})
+                for step in item["steps"]:
+                    normalize_bibliography(step,paper,inv)
+                    check_source_fields(step,paper,inv)
+                    check_claim_boundary(step,boundaries)
+                # Validate local graph, final type and every exact PDF anchor before the second pass.
+                external=[dict(id=r,kind="external",page=e["page"],quote=item["quote"],assumptions=[],deps=[],steps=[]) for r in e["deps"]]
+                validate({"sha256":sha,"items":external+[item]},pages,sha,draft=True)
+                errors=type_errors(item["steps"],out/"typechecks")
+                if not searched and attempt<2:
+                    hits=lookup_unfinished(item["steps"],errors)
+                    if hits:
+                        searched=True
+                        save(out/(e["id"]+"-library.json"),hits)
+                        if any(rows for queries in hits.values() for rows in queries.values()):
+                            prompt+="\n固定 mathlib 已安装模块中的候选声明（名称按源码打印，注意命名空间）。仅在条件匹配时使用。\n"+encode(hits)
+                            if not errors:
+                                valid_before_search = (attempt, item)
+                                continue
+                if errors and attempt<2:
+                    raise ValueError("以下步骤的目标未通过类型检查，请修正类型或导入；无法忠实译出则留空。"+encode(errors) +
+                        " / The listed goals failed type checking. Correct the types or imports, or leave a goal empty if it cannot be translated faithfully.")
+                for step in item["steps"]:
+                    if step["id"] in errors:
+                        step["rejected_goal"]=step["goal"]
+                        step["type_diagnostic"]=errors[step["id"]]
+                        step.update(goal="",tactic="",counter="",issue="open")
+                        item["complete"]=False
+                break
+            except (ValueError,KeyError,TypeError) as exc:
+                if keep_going and attempt >= 2 and valid_before_search is not None:
+                    selected, item = valid_before_search
+                    save(out/(e["id"]+"-draft-selection.json"),
+                         {"accepted_attempt":selected, "failed_refinement":attempt,"diagnostic":str(exc)})
+                    break
+                if attempt == attempts - 1: raise
+                prompt+="\n上一次结构错误："+str(exc)+"。请保留原文内容，修正接口字段。"
+                if attempt == 2 and raw is not None:
+                    prompt+="\n以下为需修订的实际草稿。对照原文修正所报问题，保留正确步骤、原行号与不确定性。"+encode(raw)
+        for step in item["steps"]:
+            step["at_source"]=review_at_source(paper,item,step,out)
+        review_prompt=("原文当时的可用性已另存 at_source。本轮结合后文核对原目标及反例适用范围，后文修正不能改变 at_source。"
+                       "独立核对附图和编号原文。faithful 表示原定理的条件、量词、含义和 complete 所声称的覆盖真实。"
+                       "steps 必须逐一返回原 id。各步 faithful 只评价该步的条件、目标和依赖是否忠实。战术代码能否编译另行检查。"
+                       "如果目标放宽了定义域，只能作为局部代数性质核对，counter_domain 填 false。"
+                       "只有目标保留了原文所有相关限制，或已核实为原文的必要推论且任何反例都能回到原定义域时，counter_domain 才填 true。"
+                       "特别检查整数性、充分大、边界、量词顺序。所有 reason 按 schema 给出中英双语并指出依据页码。"
+                       "仅使用所给材料。\n"+encode(item)+"\n"+text)
+        for attempt in range(3):
+            try:
+                review=model_response(review_prompt,out/f"{e['id']}-review-{attempt}.raw",REVIEW_SCHEMA,images)
+                validate_step_reviews(item, review)
+                break
+            except ValueError as exc:
+                if attempt==2: raise
+                review_prompt+="\n请修正核对记录。"+str(exc)
+        item["semantic_review"]=review
+        item["reviewed_claims_sha256"]=review_digest(item,sha)
+        return item
+
+    configuration_errors=[]
+    def attempt_item(j,e):
+        if configuration_errors:
+            raise configuration_errors[0]
+        try:
+            try:
+                return prepare(j,e)
+            except ModelCallError:
+                if configuration_errors: raise configuration_errors[0]
+                return prepare(j,e)
+        except APIConfigurationError as exc:
+            configuration_errors.append(exc)
+            raise
+        except (ValueError, ModelCallError) as exc:
+            if e["kind"] == "passage":
+                anchor = required[e["id"]][0]["anchor"]
+            else:
+                candidates = [a for key, anchors in locations_by_label[0].items()
+                              if key == norm(e["name"]).casefold() for a in anchors if position(a)[0] == e["page"]]
+                if len(candidates) != 1:
+                    candidates = [a for a, text in page_lines(pages[e["page"]-1],e["page"]).items()
+                                  if names_result(text,e)]
+                if not candidates:
+                    raise ValueError("无法定位未完成条目的原文 / Cannot locate the unfinished item: "+e["name"]) from exc
+                anchor = candidates[0]
+            return dict(e,anchor=anchor,quote=paper.lines[anchor],steps=[],assumptions=[],complete=False,final="",
+                        generation_failure="审查草稿或复核未完成 / Draft or review unfinished. "+str(exc))
+
+    completed={}
+    def record_item(item):
+        completed[item["id"]] = item
+        saved = [completed[e["id"]] for e in entries if e["id"] in completed]
+        save(out/"generation-progress.json",{"sha256":sha,"items":saved})
+
+    if keep_going:
+        # Generation uses the frozen page register; proof certificates are checked in dependency order later.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(attempt_item,j,e) for j,e in enumerate(entries)]
+            for future in as_completed(futures):
+                item = future.result()
+                record_item(item)
+                if "generation_failure" in item:
+                    print(f"{item['name']} · "+item["generation_failure"],flush=True)
+    else:
+        for j,e in enumerate(entries):
+            record_item(prepare(j,e))
+    all_items=[completed[e["id"]] for e in entries]
+    card={"sha256":sha,"source_version":1,"origin":"模型逐页登记并按原文复核 / Model-generated page register and source review","items":all_items,"page_review":reviewed}
+    card["generation_settings"]={"new_request_provider":"OpenAI Responses API","new_request_model":configured_model(),
+                                 "verified_legacy_cache_allowed":True}
+    if any("generation_failure" in item for item in all_items):
+        card["partial_generation"]=True
+    return card
+
+
+def topo(items, key):
+    table = {x["id"]:x for x in items}
+    if len(table)!=len(items) or any(not ID.fullmatch(i) for i in table):
+        raise ValueError("重复或不合法的 ID"
+            " / A supplied ID is duplicated or invalid.")
+    ordered, stack, done = [], set(), set()
+    def visit(i):
+        if i in done:
+            return
+        if i in stack or i not in table:
+            raise ValueError("循环或未知依赖 "+i +
+                " / The dependency chain contains a cycle or an unknown ID.")
+        stack.add(i)
+        for d in table[i].get(key,[]):
+            visit(d)
+        stack.remove(i)
+        ordered.append(table[i])
+        done.add(i)
+    for i in table:
+        visit(i)
+    return ordered
+
+def validate_generation_failure(item, card, draft):
+    allowed={"id","name","kind","page","proof_pages","deps","anchor","quote","assumptions","steps",
+             "complete","final","generation_failure","note"}
+    reason=item["generation_failure"]
+    if (draft or card.get("partial_generation") is not True or card.get("source_version")!=1
+            or not isinstance(card.get("page_review"),list)
+            or not (allowed-{"note"}).issubset(item) or set(item)-allowed
+            or not all(isinstance(item[k],str) and item[k].strip() for k in ("name","anchor","quote"))
+            or type(item["page"]) is not int or not isinstance(item["proof_pages"],list)
+            or any(type(n) is not int or not 1<=n<=len(card["page_review"]) for n in item["proof_pages"])
+            or not isinstance(item["deps"],list) or any(not isinstance(d,str) for d in item["deps"])
+            or item["complete"] is not False or item["final"]!="" or item["steps"]!=[] or item["assumptions"]!=[]
+            or item.get("note","")!="" or not isinstance(reason,str)
+            or not re.search(r"[\u3400-\u9fff]",reason) or not re.search(r"[A-Za-z]{3,}",reason)):
+        raise ValueError("未处理条目须来自逐页登记，附双语生成诊断，且不得含证明、条件或核验结论。 / "
+                         "An unprocessed item requires the full page register and a bilingual generation diagnostic. "
+                         "It cannot contain assumptions, proof steps, or verification claims.")
+
+def validate(card, pages, sha,draft=False):
+    if card.get("sha256") != sha or not card["items"]:
+        raise ValueError("审查包与输入 PDF 不匹配或为空"
+            " / The review packet does not match the input PDF or contains no items.")
+    if "source_version" in card and (type(card["source_version"]) is not int or card["source_version"]!=1):
+        raise ValueError("未知的原文依据格式"
+            " / Unknown source-evidence format.")
+    paper=PaperText(pages)
+    boundaries={position(s["anchor"]) for x in card["items"] for s in x.get("steps",[]) if s.get("anchor")}
+    failures={x["id"] for x in card["items"] if "generation_failure" in x}
+    if failures:
+        for x in card["items"]:
+            if x["id"] in failures: validate_generation_failure(x,card,draft)
+        # Failed drafts still own source claims. Keep those boundaries when
+        # checking neighboring claims from successfully generated items.
+        boundaries.update(position(u["anchor"]) for page in card["page_review"] for u in page if u["kind"]=="step")
+    boundaries=sorted(boundaries)
+    def anchor(obj):
+        n = obj["page"]
+        if not isinstance(n,int) or not 1 <= n <= len(pages) or not norm(obj["quote"]) or norm(obj["quote"]) not in norm(pages[n-1]):
+            raise ValueError(f"摘录与 PDF 第 {n} 页不匹配: {obj.get('quote')}"
+                f" / The excerpt does not match PDF page {n}.")
+        if "anchor" in obj:
+            match=re.fullmatch(r"P([1-9]\d*)L([1-9]\d*)",obj["anchor"])
+            lines=pages[n-1].splitlines()
+            if not match or int(match[1])!=n or int(match[2])>len(lines) or norm(lines[int(match[2])-1])!=norm(obj["quote"]):
+                raise ValueError("行号和 PDF 原文不匹配"
+                    " / The quoted text does not match the specified PDF line.")
+    ordered_items=topo(card["items"],"deps")
+    for x in ordered_items:
+        anchor(x)
+        review=x.get("semantic_review",{})
+        if "steps" in review:
+            schema_value(review,REVIEW_SCHEMA)
+            validate_step_reviews(x,review)
+        if x["kind"] not in ("proof","external","passage") or not isinstance(x["assumptions"],list):
+            raise ValueError("结果类型或假设字段不合法"
+                " / The result kind or assumptions field is invalid.")
+        if x["kind"]=="passage" and (x.get("complete") or x.get("final")):
+            raise ValueError("页内独立推导不能组装成编号定理"
+                " / A stand-alone passage cannot be assembled into a numbered theorem.")
+        for s in topo(x.get("steps",[]),"needs"):
+            anchor(s)
+            if "source" in s and not draft and card.get("source_version")!=1:
+                raise ValueError("带逐步依据的审查包需声明 source_version=1"
+                    " / A packet with step-level source evidence must declare source_version=1.")
+            if card.get("source_version") and not ("source" in s and "at_source" in s):
+                raise ValueError("缺少该步的原文依据或当处复核："+s["id"] +
+                    " / This step lacks source evidence or a review of the evidence available at that point.")
+            if "source" in s:
+                check_source_fields(s,paper,card["items"])
+                check_claim_boundary(s,boundaries)
+        for s in x.get("steps",[]):
+            if set(s.get("refs",[]))-set(x.get("deps",[])):
+                raise ValueError("使用了未登记的跨结果引用"
+                    " / A step cites another result that is not listed as a dependency.")
+        if x.get("complete") and (not x.get("final") or not x["steps"] or x["steps"][-1]["goal"]!=x["final"]):
+            raise ValueError("最后一步与锁定命题不同"
+                " / The final step does not match the locked proposition.")
+    if "page_review" in card:
+        reviewed=card["page_review"]
+        if len(reviewed)!=len(pages): raise ValueError("逐页复核页数不完整"
+            " / The number of page reviews does not match the number of PDF pages.")
+        named=[x for x in card["items"] if x["kind"]!="passage"]
+        locations=inventory_locations(pages)
+        check_inventory(named,locations)
+        for x in named:
+            if x["id"] in failures:
+                label=re.match(RESULT_LABEL,norm(x["name"]),re.I)
+                heading=locations[0].get(label[0].casefold(),[]) if label else []
+                candidates=[k for k in heading if position(k)[0]==x["page"]]
+                if not heading:
+                    candidates=[k for k,line in page_lines(pages[x["page"]-1],x["page"]).items() if names_result(line,x)]
+                if candidates!=[x["anchor"]]:
+                    raise ValueError("未处理条目的陈述位置不能唯一确认。 / The statement of the unprocessed item could not be uniquely located.")
+            elif x["kind"]=="proof" and not x["steps"]:
+                raise ValueError("编号结果标为含证明，但步骤为空："+x["name"] +
+                    " / This numbered result is marked as having a proof, but its step list is empty.")
+        owners={x["id"] for x in named if x["kind"]=="proof"}
+        for n,(units,seeds) in enumerate(zip(reviewed,page_inventory(pages)),1):
+            schema_value(units,PAGE_SCHEMA["properties"]["units"])
+            validate_page(units,page_lines(pages[n-1],n),seeds,owners,{x["id"] for x in named})
+        entries,required=route_units(named,reviewed)
+        if {e["id"] for e in entries}!={x["id"] for x in card["items"]}:
+            raise ValueError("逐页登记与独立推导清单不一致"
+                " / The page register and the inventory of independent derivations do not agree.")
+        expected={e["id"]:e for e in entries}
+        for x in card["items"]:
+            assigned=required[x["id"]]
+            if x["id"] in failures:
+                if x["kind"]=="passage" and (not assigned or x["anchor"]!=assigned[0]["anchor"] or any(
+                        x[k]!=expected[x["id"]][k] for k in ("name","page","proof_pages","deps"))):
+                    raise ValueError("未处理段落与逐页登记不符。 / The unprocessed passage does not match its registered anchors or dependencies.")
+            else:
+                require_anchors(x,assigned)
+            for u in assigned:
+                if set(u["uses"])-set(x.get("deps",[])):
+                    raise ValueError("审查包遗漏了逐页登记的前置结果："+u["anchor"] +
+                        " / The packet omits a prerequisite result recorded during page review.")
+
+    items={x["id"]:x for x in card["items"]}
+    evidence={}
+    unavailable={}
+    if failures:
+        for x in ordered_items:
+            missing=set().union(*(unavailable[d] for d in x.get("deps",[])))
+            if x["id"] in failures: missing.add(x["id"])
+            unavailable[x["id"]]=missing
+    for x in card["items"]:
+        binding="unbound"
+        if x.get("reviewed_claims_sha256"):
+            binding="matches" if x["reviewed_claims_sha256"]==review_digest(x,sha) else "mismatch"
+        evidence[x["id"]]={s["id"]:dict(source_evidence(paper,x,s,items),review_binding=binding) for s in x["steps"]}
+        if failures:
+            located={ref for s in x["steps"] for ref in s.get("refs",[])}
+            # An inventory dependency without a step-level attribution may
+            # affect any step in the item. Preserve that uncertainty.
+            unlocated=set().union(*(unavailable[d] for d in set(x.get("deps",[]))-located))
+            for s in topo(x["steps"],"needs"):
+                loc=evidence[x["id"]][s["id"]]
+                refs=[ref for ref in s.get("refs",[]) if unavailable[ref]]
+                missing=unlocated.union(*(unavailable[ref] for ref in refs))
+                for needed in s.get("needs",[]):
+                    missing.update(evidence[x["id"]][needed].get("unprocessed_dependencies",[]))
+                if missing:
+                    loc["unprocessed_dependencies"]=sorted(missing)
+                    if refs: loc["unprocessed_references"]=refs
+                    reason="前置结果没有通过生成校验的审查稿 / No validated audit draft is available for: "+", ".join(sorted(missing))
+                    loc["issues"].append(dict(status="source_pending",status_label=STATES["source_pending"],reason=reason))
+                    if loc["status"]=="available":
+                        loc.update(status="source_pending",status_label=STATES["source_pending"])
+    return evidence
+
+def review_digest(item,sha):
+    fields={k:v for k,v in item.items() if k!="reviewed_claims_sha256"}
+    return digest(encode(lockdata({"sha256":sha,"items":[fields]})).encode())
+
+def lockdata(card):
+    locked=json.loads(encode(card))
+    for x in locked["items"]:
+        for s in x.get("steps",[]):
+            for k in ("tactic","counter"):
+                s.pop(k,None)
+    return locked
+
+def source(s, steps, negative=False, assembly=False):
+    goal=s["goal"]
+    needs=[] if negative else s.get("needs",[])
+    imports=list(s.get("imports",["Std"]))
+    if any(not MODULE.fullmatch(m) for m in imports):
+        raise ValueError("不支持的导入 / Unsupported import")
+    expression(goal)
+    premises=" ".join(f"(h_{n} : {expression(steps[n]['goal'])})" for n in needs)
+    tactic=s.get("counter" if negative else "tactic","").strip() or "done"
+    if BAD.search(tactic.replace("<;>", " ")):
+        raise ValueError("证明文本含不受支持的构造 / The proposed proof contains unsupported syntax.")
+    calc_indent=None
+    for raw in tactic.splitlines():
+        line=raw.strip()
+        if not line: continue
+        indent=len(raw)-len(raw.lstrip())
+        if calc_indent is not None and indent<=calc_indent: calc_indent=None
+        if line=="·": continue
+        if line.startswith("·"): line=line[1:].lstrip()
+        if line.startswith("|"):
+            branch=re.fullmatch(r"\|\s*[\w' ]+\s*=>\s*(.*)",line)
+            if not branch: raise ValueError("不支持的分支 / Unsupported branch: "+line[:50])
+            line=branch[1]
+            if not line: continue
+        if calc_indent is not None and ":= by " in line:
+            line=line.split(":= by ",1)[1]
+        for part in line.split("<;>"):
+            token=part.strip().split(maxsplit=1)
+            if not token or token[0] not in TACTICS:
+                raise ValueError("不支持的战术行 / Unsupported tactic: "+part[:60])
+        if line=="calc": calc_indent=indent
+    if negative:
+        goal="¬ ("+goal+")"
+    body = "\n".join("  "+line for line in tactic.splitlines())
+    name="step_"+s["id"] if assembly else "auditTarget"
+    stmt=f"theorem {name} {premises} : {goal} := by\n{body}\n"
+    return imports,stmt,name
+
+def run_lean(path, math):
+    cmd=["lake","env","lean"] if math else ["lean"]
+    return run(cmd+[str(path.resolve())],cwd=VENDOR/"mathlib" if math else path.parent,timeout=120)
+
+def compiled(folder, stem, code, name, meta):
+    path=folder/(stem+".lean")
+    lines=code.splitlines()
+    pos=next((i for i,line in enumerate(lines) if not line.startswith("import ")),len(lines))
+    lines.insert(pos,"set_option autoImplicit false")
+    text="\n".join(lines)+"\n#print axioms "+name+"\n"
+    key=digest((text+encode(meta)).encode())
+    result=folder/(stem+".json")
+    logpath=folder/(stem+".log")
+    if result.is_file() and logpath.is_file() and path.is_file() and path.read_text()==text:
+        try:
+            cached=load(result)
+            if (cached.get("key")==key and cached.get("ok") is True and cached.get("exit")==0
+                    and cached.get("log_sha256")==digest(logpath.read_bytes())):
+                return cached
+        except (ValueError,AttributeError):
+            pass  # An interrupted or older checkpoint can be rebuilt from the locked source.
+    write(path,text)
+    math="import Mathlib" in text
+    rc,log=run_lean(path,math)
+    write(logpath,log)
+    m=re.search(re.escape("'"+name+"'")+r" depends on axioms:\s*\[([^\]]*)\]",log,re.S)
+    axioms=[v.strip() for v in m[1].split(",") if v.strip()] if m else []
+    inspected=m is not None or ("'"+name+"' does not depend on any axioms") in log
+    ok=rc==0 and inspected and not set(axioms)-ALLOWED_AXIOMS and "declaration uses 'sorry'" not in log
+    r={"ok":ok,"exit":rc,"axioms":axioms,"key":key,"file":path.name,"log":logpath.name,
+       "log_sha256":digest(log.encode())}
+    save(result,r)
+    return r
+
+def header_for(modules, refs, folder):
+    """Only embed complete earlier results expressly cited at this step."""
+    imports=set(modules)
+    bodies=[]
+    for ref in sorted(set(refs)):
+        lines=(folder.parent/ref/"original.lean").read_text().splitlines()
+        imports.update(line[7:] for line in lines if line.startswith("import "))
+        body="\n".join(line for line in lines if not line.startswith(("import ","#print axioms ","set_option autoImplicit ")))
+        bodies.append(f"namespace Dep_{ref}\n{body}\nend Dep_{ref}\n")
+    return "".join("import "+m+"\n" for m in sorted(imports))+"\n".join(bodies)
+
+def check_step(s, steps, folder, meta, feedback, negative, result):
+    field="counter" if negative else "tactic"
+    key="counter" if negative else "check"
+    stem=s["id"]+("_neg" if negative else "")
+    draft=dict(s)
+    for attempt in range(2 if feedback else 1):
+        refs=[] if negative else s.get("refs",[])
+        try:
+            mods,stmt,name=source(draft,steps,negative=negative)
+            code=header_for(mods,refs,folder)+stmt
+            check=compiled(folder,stem+("_retry" if attempt else ""),code,name,meta)
+            result[key]=check
+            if check["ok"]: return draft
+            diagnostic=(folder/check["log"]).read_text()[-3500:]
+        except (ValueError,KeyError) as exc:
+            diagnostic=str(exc)
+        result.setdefault("diagnostics",[]).append({"path":key,"attempt":attempt+1,"detail":diagnostic})
+        if feedback and not attempt:
+            deps={} if negative else {d:steps[d]["goal"] for d in s.get("needs",[])}
+            prompt=("只修改战术以核对原文指定步骤。保持锁定的目标、量词与条件。"
+                    "允许的行首战术为 "+", ".join(sorted(TACTICS))+"。支持分支点和 <;>，不要使用单独分号。"
+                    "若不能依原文修复则返回 done。\n"+
+                    encode({"target":"¬ ("+s["goal"]+")" if negative else s["goal"],"original_step":s["note"],
+                            "imports":s.get("imports",["Std"]),"premises":deps,"refs":refs if not negative else [],
+                            "tactic":draft.get(field,""),"diagnostic":diagnostic}))
+            try:
+                reply=model_response(prompt,folder/(stem+"-retry.raw"),FEEDBACK_SCHEMA)
+                draft[field]=reply["tactic"]
+            except APIConfigurationError:
+                raise
+            except (OSError,ValueError) as exc:
+                result.setdefault("diagnostics",[]).append({"path":key,"attempt":2,"detail":str(exc)})
+                break
+    return None
+
+def generation_failure_result(item):
+    return {"status":"skipped","status_label":STATES["skipped"],"steps":[],
+            "generation_failure":item["generation_failure"]}
+
+def audit_item(item,folder,meta,passed,feedback,registered=False,evidence=None,source_passed=None):
+    folder.mkdir(parents=True,exist_ok=True)
+    if "generation_failure" in item: return generation_failure_result(item)
+    results,done,approved,decls,imports=[],{},set(),[],set()
+    source_passed=passed if source_passed is None else source_passed
+    steps={s["id"]:s for s in item.get("steps",[])}
+    if item["kind"]=="external":
+        return {"status":"external","status_label":STATES["external"],"steps":[]}
+    review=item.get("semantic_review",{})
+    individual={r["id"]:r for r in review.get("steps",[])}
+    ordered=topo(list(steps.values()),"needs")
+    for s in ordered:
+        sid=s["id"]
+        r={"id":sid,"status":"open","note":s["note"]}
+        results.append(r)
+        verdict=individual.get(sid,review)
+        loc=(evidence or {}).get(sid,{})
+        if loc: r["source"]=loc
+        unavailable=loc.get("unprocessed_dependencies",[])
+        if s.get("refs"):
+            r["verified_refs"]={ref:bool(source_passed.get(ref)) and ref not in loc.get("unprocessed_references",[]) for ref in s["refs"]}
+        availability=loc.get("status","available")
+        unverified_citation=any(b["kind"]=="bibliography" for b in s.get("source",{}).get("basis",[])) or any(
+            b["kind"]=="bibliography" for b in loc.get("basis",[]))
+        if unverified_citation and availability=="available": availability="source_pending"
+        blocked=[d for d in s.get("needs",[]) if d not in done]+[d for d in s.get("refs",[]) if not passed.get(d)]
+        scope_deps=[d for d in s.get("needs",[]) if d not in approved]+[d for d in s.get("refs",[]) if not source_passed.get(d)]
+        faithful=verdict.get("faithful") is not False
+        if not faithful:
+            r["diagnostic"]="独立语义核对未通过 / The independent review found a mismatch between the formalization and the source: "+verdict.get("reason","")
+        elif not s["goal"]:
+            r["status"]="gap" if s.get("issue")=="gap" else "open"
+            if s.get("type_diagnostic"): r["diagnostic"]="锁定前类型检查未通过 / Type checking failed before the target was locked: "+s["type_diagnostic"]
+        elif blocked or unavailable:
+            r["status"]="blocked"
+            r["diagnostic"]="正向证明缺少已证依赖 / The forward proof requires these unverified prerequisites: "+", ".join(dict.fromkeys([*blocked,*unavailable]))
+        else:
+            draft=check_step(s,steps,folder,meta,feedback,False,r)
+            if draft is not None:
+                done[sid]=True
+                mods,stmt,_=source(draft,steps,assembly=True)
+                decls.append(stmt)
+                imports.update(mods)
+                r["status"]="pass"
+        r["before_source"]=r["status"]
+        if availability=="future" or (availability=="gap" and faithful):
+            r["status"]=availability
+        elif availability=="source_pending" and r["status"]=="pass":
+            r["status"]="source_pending"
+        if r["status"]=="pass" and scope_deps:
+            r.update(status="blocked",diagnostic="依赖尚未通过原文核查 / These prerequisites have yet to pass review against the source: "+", ".join(scope_deps))
+        if r["status"]=="pass" and evidence is not None and not registered:
+            assessment=individual.get(sid,{})
+            if loc.get("review_binding")!="matches" or assessment.get("faithful") is not True or not assessment.get("reason","").strip():
+                r.update(status="translation_pending",diagnostic="数学证书已保存，缺少绑定到当前命题和原句的逐步译文复核记录。 / "
+                         "The formal proof certificate was saved. A step-level review linking this formal statement to its source passage is still needed.")
+        if r["status"]=="pass":
+            approved.add(sid)
+        elif s["goal"] and s.get("counter") and check_step(s,steps,folder,meta,feedback,True,r) is not None:
+            scoped=faithful and not unverified_citation and verdict.get("counter_domain",registered and "semantic_review" not in item)
+            if r["before_source"]!="pass" and faithful:
+                r["before_source"]="refuted" if scoped else "counter_only"
+            if loc and (loc["claim"] is None or any(b["kind"]=="assumption" and b["timing"]=="source_pending" for b in loc["basis"])):
+                scoped=False
+            if loc.get("cut_review_pending") and (
+                    not individual.get(sid,{}).get("counter_domain") or
+                    any(b.get("timing")=="source_pending" for b in loc["basis"])):
+                scoped=False
+            if evidence is not None and not registered and (loc.get("review_binding")!="matches" or not individual.get(sid,{}).get("reason","").strip()):
+                scoped=False
+                r["diagnostic"]=("反证针对锁定的 Lean 命题，缺少绑定到当前译文和原文范围的复核记录。 / "
+                                 "Lean verified the negation of the locked statement. A review confirming that this formalization matches the scope of the original claim is still needed.")
+            if unavailable:
+                scoped=False
+                r["diagnostic"]="原文适用范围依赖尚未处理的前置结果 / The original scope depends on these unprocessed prerequisites: "+", ".join(unavailable)
+            r.update(status="refuted" if scoped else "counter_only",counter_domain=scoped)
+    by_id={r["id"]:r for r in results}
+    results=[by_id[key] for key in steps]
+    status="refuted" if any(r["status"]=="refuted" for r in results) else "future" if any(r["status"]=="future" for r in results) else "gap" if any(r["status"]=="gap" for r in results) else "open"
+    if item["kind"]=="passage" and results and review.get("faithful",True) and len(approved)==len(results):
+        status="passage_checked"
+    elif status=="open" and any(r["status"]=="translation_pending" for r in results):
+        status="translation_pending"
+    out={"status":status,"steps":results}
+    if review.get("faithful") is False: out["statement_diagnostic"]=review.get("reason","")
+    if review.get("faithful",True) and item.get("complete") and len(done)==len(steps) and all(passed.get(d) for d in item.get("deps",[])):
+        last=list(steps)[-1]
+        lines=[]
+        for s in ordered:
+            sid=s["id"]
+            args=" ".join("p_"+d for d in s.get("needs",[]))
+            lines.append(f"  have p_{sid} := step_{sid} {args}")
+        all_refs={ref for step in steps.values() for ref in step.get("refs",[])}
+        combined=header_for(imports,all_refs,folder)+"\n".join(decls)+f"\ntheorem original : {item['final']} := by\n"+"\n".join(lines)+"\n  exact p_"+last+"\n"
+        out["assembly"]=compiled(folder,"original",combined,"original",meta)
+        if out["assembly"]["ok"] and len(approved)==len(steps) and all(source_passed.get(d) for d in item.get("deps",[])):
+            if registered or evidence is None or (review.get("faithful") is True and review.get("reason","").strip()):
+                out["status"]="pass"
+            else:
+                out.update(status="translation_pending",statement_diagnostic="最终结论的译文覆盖范围尚未复核。 / "
+                           "The scope of the formalized conclusion still needs to be checked against the original statement.")
+    out["status_label"]=STATES[out["status"]]
+    for result in results:
+        result["status_label"]=STATES[result["status"]]
+    return out
+
+def rethlas_reports(card, outcomes, folder):
+    # Rethlas 的二值 verdict 只用于已经有决定性证据的步骤。
+    exports={}
+    for item in card["items"]:
+        out=outcomes.get(item["id"],{})
+        for s,r in zip(item.get("steps",[]),out.get("steps",[])):
+            if r["status"] not in ("pass","refuted"): continue
+            wrong=r["status"]=="refuted"
+            check=r["counter" if wrong else "check"]
+            loc=f"{item['name']} / PDF {s['page']} / {s['id']}"
+            finding={"location":loc,"issue":s["note"],"evidence":item["id"]+"/"+check["log"]}
+            summary=f"{loc} · {STATES[r['status']]}。结论限于锁定的局部目标。 / This finding applies to the locked local claim."
+            hints=("核对该处的前提或边界条件，将修订方案另存。 / "
+                   "Check the assumptions or boundary conditions at this step and save any proposed revision separately.") if wrong else ""
+            exports[item["id"]+"/"+s["id"]]={
+                "verification_report":{"summary":summary,"critical_errors":[finding] if wrong else [],
+                                       "gaps":[],"checked_items":[s["goal"]]},
+                "verdict":"wrong" if wrong else "correct","repair_hints":hints}
+    save(folder/"rethlas-steps.json",exports)
+    program = "import json,runpy,sys; f=runpy.run_path(sys.argv[1])['validate_verification_output']; print(json.dumps({k:f(v) for k,v in json.load(open(sys.argv[2])).items()}))"
+    validator=VENDOR/"Rethlas/agents/verification/mcp/server.py"
+    candidates=[os.environ.get("RETHLAS_PYTHON"),sys.executable,str(Path.home()/"anaconda3/bin/python"),str(Path.home()/"opt/anaconda3/bin/python")]
+    for exe in dict.fromkeys(p for p in candidates if p and Path(p).is_file()):
+        rc,log=run([exe,"-c",program,str(validator),str(folder/"rethlas-steps.json")])
+        if rc: continue
+        results=json.loads(log)
+        if all(v["valid"] for v in results.values()):
+            save(folder/"rethlas-validation.json",{"validated":True,"checks":results})
+            return
+    save(folder/"rethlas-validation.json",{"validated":False,"reason":
+         "上游校验器未能运行，或至少一条记录未通过校验。详见 rethlas-steps.json。 / "
+         "The upstream validator could not run, or at least one record failed validation. See rethlas-steps.json."})
+
+def source_register(card,pages,seeds,outcomes,folder):
+    source=[page_lines(page,n) for n,page in enumerate(pages,1)]
+    paper=PaperText(pages)
+    mapped={}
+    for item in card["items"]:
+        states={r["id"]:r["status"] for r in outcomes.get(item["id"],{}).get("steps",[])}
+        for s in item["steps"]:
+            key=s.get("anchor")
+            if not key:
+                loc=paper.location(s)
+                if not loc: continue
+                key=loc["start"]
+            status=states.get(s["id"],"skipped")
+            mapped.setdefault(key,[]).append(dict(item=item["id"],step=s["id"],status=status,status_label=STATES[status]))
+    reviewed=card.get("page_review")
+    failures={x["id"] for x in card["items"] if "generation_failure" in x}
+    unfinished={}
+    if failures:
+        _,required=route_units([x for x in card["items"] if x["kind"]!="passage"],reviewed)
+        for item_id in sorted(failures):
+            for u in required[item_id]:
+                unfinished.setdefault(u["anchor"],[]).append(item_id)
+    records=[]
+    text=["# 逐页推导登记 / Page-by-page register of derivations","",
+          "行号按 PDF 物理页和提取文本排列。每条记录保留原行，邻行用于辨认上下限等跨行符号。步骤状态仅对应其锁定目标。","",
+          "The line numbers refer to the extracted text on each physical PDF page. Each entry quotes the source line. "
+          "The JSON register includes neighboring lines to help read notation split across lines, such as limits of integration. "
+          "Each step status applies to its locked claim.",""]
+    total=linked=contexts=0
+    for n,lines in enumerate(source,1):
+        grouped={key:u for u in (reviewed[n-1] if reviewed else []) for key in u["lines"]}
+        rows=[]
+        text.extend([f"## PDF 第 {n} 页 / PDF page {n}",""])
+        raw=pages[n-1].splitlines()
+        for k,line in lines.items():
+            kinds=seeds[n-1].get(k,[])
+            kind_labels=[BILINGUAL_SIGNALS[kind] for kind in kinds]
+            unit=grouped.get(k,{})
+            primary=unit.get("anchor",k)
+            matches=mapped.get(primary,[])
+            unavailable=unfinished.get(primary,[])
+            if not (kinds or unit or matches): continue
+            context=unit.get("kind")=="context"
+            if context: matches=[]
+            total+=1
+            linked+=bool(matches)
+            contexts+=context
+            i=int(k.split("L")[1])-1
+            start=max(0,i-2)
+            rows.append(dict(anchor=k,quote=line,kinds=kinds,kind_labels=kind_labels,unit=unit.get("anchor"),note=unit.get("note",""),
+                             context=context,steps=matches,excerpt_start=start+1,excerpt=raw[start:i+3]))
+            if unavailable: rows[-1]["unprocessed_items"]=unavailable
+            links=[]
+            for m in matches:
+                item_id,step_id=m["item"],m["step"]
+                target=f"item-{item_id}" if m["status"]=="skipped" else f"step-{item_id}-{step_id}"
+                links.append(f"[{item_id}/{step_id}](report.md#{target})（{STATES[m['status']]}）")
+            for item_id in unavailable:
+                links.append(f"[{item_id}](report.md#item-{item_id})（未处理，审查稿生成未完成 / Unprocessed, draft generation incomplete）")
+            status="背景行 / Context line" if context else ", ".join(links) or "待审，尚无对应步骤 / Awaiting review, no linked step"
+            text.extend([f"- **{k}** {' · '.join(kind_labels) or '原文定位 / Source location'} · {status}",f"  > {line}"])
+            if unit: text.append("  "+unit["note"])
+        if not rows: text.append("本页无已登记行。 / No lines were registered on this page.")
+        text.append("")
+        records.append(dict(page=n,rows=rows))
+    counts=dict(pages=len(pages),model_reviewed_pages=len(reviewed or []),lines=total,mapped=linked,context=contexts,pending=total-linked-contexts)
+    if failures: counts["unprocessed_registered_anchors"]=len(unfinished)
+    save(folder/"page-register.json",dict(sha256=card["sha256"],counts=counts,pages=records))
+    write(folder/"page-register.md","\n".join(text))
+    return counts
+
+def open_step_reason(step, result):
+    paths = {attempt["path"] for attempt in result.get("diagnostics", [])}
+    if "check" in result:
+        forward = ("正向证明未通过验证。", "Lean did not verify the proposed proof.")
+    elif "check" in paths:
+        forward = ("正向证明未能提交给 Lean。", "The proposed proof could not be submitted to Lean.")
+    elif not step.get("goal"):
+        forward = ("尚无可提交的 Lean 命题，本次未检查正向证明。",
+                   "No Lean statement was available, so the proposed proof could not be checked.")
+    elif result.get("diagnostic"):
+        forward = ("原文与 Lean 命题的对应关系未通过复核，本次未检查正向证明。",
+                   "The review could not establish that the Lean statement matched the source, so the proof was not checked.")
+    else:
+        forward = ("本次没有正向证明的检查结果。", "No result was recorded for the proposed proof.")
+
+    if "counter" in result:
+        negative = ("反证候选未通过验证。", "Lean did not verify the proposed proof of negation.")
+    elif "counter" in paths:
+        negative = ("反证候选未能提交给 Lean。", "The proposed proof of negation could not be submitted to Lean.")
+    elif step.get("counter"):
+        negative = ("反证候选尚未提交给 Lean。", "The proposed proof of negation has not been submitted to Lean.")
+    else:
+        negative = ("本次未提供反证候选。", "No proof of negation was proposed.")
+    return f"{forward[0]}{negative[0]} {forward[1]} {negative[1]}"
+
+def report(card, outcomes, meta, folder, pages, seeds):
+    def counted(number, noun):
+        return f"{number} {noun}" if number==1 else f"{number} {noun}s"
+
+    def claim_quote(step,result):
+        # The packet's quote identifies the physical line; the reviewed claim
+        # can end in the middle of that line or extend across several lines.
+        claim=result.get("source",{}).get("claim")
+        return claim["quote"] if claim else step["quote"]
+
+    def item_name(item):
+        if item["kind"]=="passage" and item["name"]==f"第 {item['page']} 页独立推导":
+            return f"{item['name']} / Unnumbered argument on page {item['page']}"
+        return item["name"]
+
+    failures={x["id"]:generation_failure_result(x) for x in card["items"] if "generation_failure" in x}
+    if failures:
+        outcomes={**outcomes,**failures}
+    origin=card["origin"]
+    if origin=="Codex 逐页登记并按原文复核":
+        origin+=" / Codex registered each page and checked the steps against the source."
+    proofs=[x for x in card["items"] if x["kind"]=="proof"]
+    attempted=[x for x in proofs if x["id"] in outcomes and outcomes[x["id"]]["steps"]]
+    full=sum(outcomes[x["id"]]["status"]=="pass" for x in attempted)
+    partial=sum(outcomes[x["id"]]["status"]!="pass" and any(s["status"]=="pass" for s in outcomes[x["id"]]["steps"]) for x in attempted)
+    flat=[s for x in attempted for s in outcomes[x["id"]]["steps"]]
+    def sent(s): return "check" in s or "counter" in s
+    nlean=sum(sent(s) for s in flat)
+    ok=sum(s["status"]=="pass" for s in flat)
+    counts={"proofs":len(proofs),"attempted":len(attempted),"compiled_proofs":sum(any(sent(s) for s in outcomes[x["id"]]["steps"]) for x in attempted),"full":full,"partial":partial,"unprocessed":len(proofs)-len(attempted),"steps":len(flat),"steps_compiled":nlean,"steps_passed":ok,"refuted_steps":sum(s["status"]=="refuted" for s in flat)}
+    counts.update(counter_candidates=sum(bool(s.get("counter")) for x in attempted for s in x["steps"]),
+                  counter_compiled=sum("counter" in s for s in flat),
+                  counter_only=sum(s["status"]=="counter_only" for s in flat))
+    only=meta.get("only")
+    scope=(f"`{only}` 及其前置结果 / `{only}` and its prerequisites" if only
+           else "审查包中的全部条目 / All items in the review packet")
+    lines=["# 原证明审查报告 / Proof audit report","",
+           f"本次核查范围 / Scope of this run · {scope}  ",
+           f"输入文件 / Input PDF (SHA-256) · `{card['sha256']}`  ",
+           f"审查包来源 / Review packet origin · {origin}  ",
+           f"Lean 版本 / Lean version · {meta['lean']}  ",
+           f"Mathlib 提交 / Mathlib commit · `{meta['mathlib']}`","",
+           f"审查包收录 {len(proofs)} 项含原文论证的编号结果，已审读 {len(attempted)} 项，其中 {counts['compiled_proofs']} 项实际调用 Lean。完整通过 {full} 项、部分通过 {partial} 项、未处理 {counts['unprocessed']} 项。",
+           f"The packet contains {counted(len(proofs),'numbered result')} with supporting arguments in the source. The audit examined {len(attempted)} and used Lean for {counts['compiled_proofs']}. It fully verified {full}, partially verified {partial}, and left {counts['unprocessed']} unprocessed.","",
+           f"编号证明记录 {len(flat)} 个检查点，其中 {nlean} 个提交给 Lean，{ok} 个通过。外引结果及猜想另列。",
+           f"The audit recorded {counted(len(flat),'step')} in numbered proofs, submitted {nlean} to Lean, and verified {ok}. External results and conjectures are listed separately.","",
+           f"编号证明中有 {counts['counter_candidates']} 个反证候选，其中 {counts['counter_compiled']} 个已提交给 Lean。原文范围内已证伪 {counts['refuted_steps']} 步，另有 {counts['counter_only']} 步仅证伪译出命题。",
+           f"The audit recorded {counted(counts['counter_candidates'],'proposed proof')} of negation in numbered proofs and submitted {counts['counter_compiled']} to Lean. It established {counted(counts['refuted_steps'],'refutation')} under the original assumptions and {counted(counts['counter_only'],'further refutation')} of the translated statement alone.","",
+           "反例（counterexample）是满足前提、却使结论不成立的具体例子。审查包中的 `counter` 保存反证候选，即尝试证明命题的否定（proof of negation）的 Lean 代码。它可以给出具体反例，也可以直接推出矛盾。",
+           "A counterexample satisfies the assumptions and makes the conclusion false. The `counter` field contains a proposed Lean proof of negation, which may use a counterexample or derive a contradiction directly.",""]
+    reg=source_register(card,pages,seeds,outcomes,folder)
+    counts["page_register"]=reg
+    if failures:
+        counts["generation_failures"]=len(failures)
+        failed_anchors=reg["unprocessed_registered_anchors"]
+        lines[0]="# 部分审查报告 / Partial proof audit report"
+        lines[2:2]=[f"**{len(failures)} 个条目的审查稿未通过生成校验，涉及 {failed_anchors} 个登记位置。这些条目未作数学判定。**",
+                    f"**Draft generation failed for {counted(len(failures),'item')} covering {counted(failed_anchors,'registered anchor')}. These items received no mathematical verdict.**",""]
+    separate=[r for x in card["items"] if x["kind"]=="passage" for r in outcomes.get(x["id"],{}).get("steps",[])]
+    counts["passage_steps"]=len(separate)
+    counts["passage_steps_passed"]=sum(r["status"]=="pass" for r in separate)
+    counts["passage_steps_refuted"]=sum(r["status"]=="refuted" for r in separate)
+    lines.extend(["## 逐页推导登记 / Page-by-page review","",
+                  f"扫描 {reg['pages']} 页，其中 {reg['model_reviewed_pages']} 页有本流程的逐页模型复核。"
+                  f"登记 {reg['lines']} 行，{reg['mapped']} 行可定位到审查步骤，{reg['context']} 行标为背景，{reg['pending']} 行待审。",
+                  f"The audit scanned {counted(reg['pages'],'page')}. The model reviewed {counted(reg['model_reviewed_pages'],'page')} individually. The audit registered {counted(reg['lines'],'line')}, linked {reg['mapped']} to audit steps, marked {reg['context']} as context, and left {reg['pending']} pending.","",
+                  f"独立段落审读 {len(separate)} 步，Lean 验证 {counts['passage_steps_passed']} 步，原文范围内已证伪 {counts['passage_steps_refuted']} 步。证明总数只计审查包中的编号证明。",
+                  f"In unnumbered passages, the audit examined {counted(len(separate),'step')}, verified {counts['passage_steps_passed']} with Lean, and refuted {counts['passage_steps_refuted']} under the original assumptions. The proof totals above count numbered proofs only.","",
+                  "[逐页查看原文和状态 / Source text and status by page](page-register.md) · [含相邻原文行的结构化登记 / Structured register with surrounding lines](page-register.json)",""])
+    changes=[]
+    for item in card["items"]:
+        for r in outcomes.get(item["id"],{}).get("steps",[]):
+            if r.get("before_source",r["status"])!=r["status"]:
+                why=[i["reason"] for i in r["source"]["issues"]]
+                if r.get("diagnostic"): why.append(r["diagnostic"])
+                changes.append(dict(item=item["id"],step=r["id"],previous=r["before_source"],previous_label=STATES[r["before_source"]],
+                                    current=r["status"],current_label=STATES[r["status"]],reasons=why))
+    counts["source_changes"]=len(changes)
+    counts["lean_positive_certificates"]=sum(r.get("check",{}).get("ok",False) for r in flat)
+    save(folder/"source-changes.json",changes)
+    lines.extend(["## 原文依据与译文核查 / Source evidence and translation review","",f"加入原文位置、依赖和译文核对后有 {len(changes)} 步改变判定。编号证明保留 {counts['lean_positive_certificates']} 份正向 Lean 证书。",
+                  f"Checking source locations, dependencies, and translations changed the verdict for {counted(len(changes),'step')}. The audit retained {counted(counts['lean_positive_certificates'],'Lean proof certificate')} for steps in numbered proofs.",""])
+    if not card.get("source_version"):
+        lines+=["旧包只有整项假设时，逐项查找这些假设的原句。译写或歧义使假设无法唯一定位时，该步保留数学证书，原文依据待核。",
+                "For older packets with assumptions recorded at the item level, the audit looks up each assumption in the source. If wording or ambiguity prevents a unique match, the proof certificate is retained and the source evidence awaits review.",""]
+    for c in changes:
+        lines.append(f"- {c['item']}/{c['step']}：{STATES[c['previous']]} → {STATES[c['current']]}。"+"；".join(c["reasons"]))
+    lines+=["","[各步来源、引用原句及后文修正 / Sources, citations, and later corrections](source-evidence.json)",""]
+    first=None
+    for x in topo(card["items"],"deps"):
+        for r in outcomes.get(x["id"],{}).get("steps",[]):
+            if r["status"]!="pass":
+                first=x,r
+                break
+        if first: break
+    if first:
+        x,r=first
+        s=next(s for s in x["steps"] if s["id"]==r["id"])
+        conditions="；".join(h.rstrip("。；") for h in x["assumptions"]) or "见原文 / See source"
+        lines+=["## 首个未通过的步骤 / First step that did not pass","",
+                f"{item_name(x)} · 第 {s['page']} 页 / PDF page {s['page']} · `{s['id']}` · **{STATES[r['status']]}**",
+                f"> {claim_quote(s,r)}",""]
+        if r["status"]=="open": lines+=[open_step_reason(s,r),""]
+        lines+=[f"原文条件 / Source assumptions · {conditions}  ",
+                f"局部前置 / Prerequisite steps · {', '.join(s.get('needs',[])) or '无 / None'}  ",
+                f"Lean 目标 / Lean goal · " + (f"`{s['goal']}`" if s["goal"] else "尚未忠实译出 / No faithful translation available"),
+                s["note"],""]
+        if r.get("counter",{}).get("ok"):
+            lines+=[f"[已验证的反证 / Verified proof of negation]({x['id']}/{r['counter']['file']}) · [公理检查 / Axiom check]({x['id']}/{r['counter']['log']})",""]
+        if r.get("diagnostic"): lines+=[r["diagnostic"],""]
+        if r.get("diagnostics") and not r.get("check"): lines+=["诊断记录 / Diagnostic record","","```text",r["diagnostics"][0]["detail"][-1800:],"```",""]
+        if r.get("check"):
+            lines += ["编译诊断 / Compiler diagnostics", "", "```text",(folder/x["id"]/r["check"]["log"]).read_text()[-1800:].strip(),"```",""]
+    for x in card["items"]:
+        result=outcomes.get(x["id"],{"status":"skipped","steps":[]})
+        scope_reasons={v["id"]:v.get("reason","") for v in x.get("semantic_review",{}).get("steps",[])}
+        lines.append(f'<a id="item-{x["id"]}"></a>')
+        status="原论证含已证伪的步骤 / A step in the original argument was refuted" if result["status"]=="refuted" else STATES[result["status"]]
+        lines += [f"## {item_name(x)} · {status}","",
+                  f"陈述见 PDF 第 {x['page']} 页。 / Statement on PDF page {x['page']}. {x.get('note','')}",
+                  f"> {x['quote']}","",f"条件 / Assumptions · {'；'.join(x['assumptions']) or '见原文 / See source'}  ",
+                  f"结果依赖 / Prerequisite results · {', '.join(x.get('deps',[])) or '无已列前置结果 / None listed'}",""]
+        if x["id"] in failures:
+            lines += ["审查稿生成未完成 / Draft generation incomplete", "", x["generation_failure"],""]
+            continue
+        if result.get("statement_diagnostic"): lines += ["整项翻译复核意见 / Statement translation review · "+result["statement_diagnostic"],""]
+        if result["status"]=="open":
+            if result.get("assembly") and not result["assembly"]["ok"]:
+                lines += ["各步合并后的完整证明未通过验证。 Lean did not verify the proof assembled from the individual steps.",""]
+            elif result["steps"] and all(r["status"]=="pass" for r in result["steps"]):
+                lines += ["已登记的步骤均已验证，完整命题尚未获验证。 Every registered step passed. Verification of the full statement remains open.",""]
+            else:
+                lines += ["完整命题尚未获验证。各步的检查结果见下文。 Verification of the full statement remains open. The individual step results follow.",""]
+        for s,r in zip(x.get("steps",[]),result["steps"]):
+            lines.append(f'<a id="step-{x["id"]}-{s["id"]}"></a>')
+            lines.append(f"- 第 {s['page']} 页 / PDF page {s['page']} · **{STATES[r['status']]}** · `{s['id']}`  ")
+            if s["note"]: lines.append(f"  {s['note']}  ")
+            lines.append(f"  原文 / Source · “{claim_quote(s,r)}”")
+            if r["status"]=="open": lines.append("  "+open_step_reason(s,r))
+            if r["status"] in ("refuted","counter_only"):
+                scope_reason = scope_reasons.get(s["id"],"")
+                if scope_reason and scope_reason != s["note"]:
+                    lines.append("  反证范围复核 / Review of the refutation’s scope · "+scope_reason)
+            loc=r.get("source",{})
+            if loc:
+                claim=loc["claim"]
+                lines.append("  结论范围 / Source span · "+(claim["start"]+"–"+claim["end"] if claim else "原文依据待核 / Source evidence awaits review"))
+                for problem in loc["issues"]: lines.append("  来源核查 / Source review · "+problem["reason"])
+                for b in loc["basis"]:
+                    q=b["location"]
+                    if not q: continue
+                    label={"assumption":"假设 / Assumption","definition":"定义 / Definition","step":"前置步骤 / Prerequisite step","step_target":"前置结论 / Prerequisite conclusion",
+                           "reference":"引用原句 / Citation","reference_target":"所引陈述 / Cited statement","forward_citation":"作者提前引用的原句 / Explicit forward citation",
+                           "bibliography":"外部文献 / External bibliography"}[b["kind"]]
+                    if b["kind"]=="bibliography": label+=" · "+b["target"]
+                    if b.get("timing")=="future": label+="（当处尚未给出 / Introduced later）"
+                    if b.get("timing")=="source_pending" and b["kind"]!="bibliography": label+="（位置关系待核 / Relative source order unconfirmed）"
+                    lines.append(f"  {label} · {q['start']}–{q['end']} “{q['quote']}”")
+                for ref,ok in r.get("verified_refs",{}).items():
+                    lines.append(f"  引用 / Reference {ref} · "+("已独立核验 / Independently verified" if ok else "尚未独立核验 / Independent verification pending"))
+                for q in loc["later"]: lines.append(f"  后文补充 / Later addition · {q['start']}–{q['end']} “{q['quote']}”")
+            if s["goal"]: lines.append(f"  Lean 目标 / Lean goal · `{s['goal']}`")
+            for k in ("check","counter"):
+                if k in r:
+                    c=r[k]
+                    label="正向证明 / Proposed proof" if k=="check" else ("已验证的反证 / Verified proof of negation" if c["ok"] else "未通过验证的反证候选 / Unverified proof of negation")
+                    lines.append(f"  [{label}]({x['id']}/{c['file']}) · [编译日志 / Compiler log]({x['id']}/{c['log']})")
+            if r.get("diagnostic"): lines.append("  "+r["diagnostic"])
+            for d in r.get("diagnostics",[]):
+                label="反证候选 / Proposed proof of negation" if d["path"]=="counter" else "正向证明 / Proposed proof"
+                lines.extend(["",f"  {label} · 尝试 {d['attempt']} 的诊断 / Diagnostics for attempt {d['attempt']}","","  ```text"]+
+                             ["  "+line for line in d["detail"][-1800:].splitlines()]+["  ```"])
+        if result.get("assembly"): lines.append(f"[完整命题 / Full statement]({x['id']}/original.lean) · [公理检查 / Axiom check]({x['id']}/original.log)")
+        lines.append("")
+    rethlas_reports(card,outcomes,folder)
+    save(folder/"results.json",{"counts":counts,"outcomes":outcomes})
+    write(folder/"report.md","\n".join(lines))
+    return counts
+
+def pdf_pages(pdf):
+    rc,extracted=run(["pdftotext","-layout",str(pdf),"-"])
+    if rc: raise ValueError("PDF 提取失败："+extracted[-500:] +
+        " / PDF text extraction failed. The extractor diagnostic is shown above.")
+    pages=extracted.split("\f")
+    if pages and not pages[-1].strip(): pages.pop()
+    info=checked(["pdfinfo",str(pdf)])
+    count=re.search(r"^Pages:\s+(\d+)",info,re.M)
+    if not count or int(count[1])!=len(pages):
+        raise ValueError("PDF 实际页数与提取文本页数不一致"
+            " / The PDF page count could not be confirmed against the extracted text.")
+    if not any(p.strip() for p in pages):
+        raise ValueError("PDF 没有可用文本层，需先生成可定位的 OCR 文本"
+            " / The PDF has no usable text layer. Generate OCR text that can be located by page and line.")
+    return pages
+
+def main():
+    p=argparse.ArgumentParser()
+    sub=p.add_subparsers(dest="command",required=True)
+    sub.add_parser("set-key",help="在 macOS 登录钥匙串中保存或更换此项目的 API 密钥")
+    v=sub.add_parser("verify")
+    v.add_argument("pdf",type=Path)
+    v.add_argument("--out",required=True,type=Path)
+    mode=v.add_mutually_exclusive_group()
+    mode.add_argument("--review",type=Path,help="重放已核对的审查包")
+    mode.add_argument("--fresh",action="store_true",help="从此 PDF 生成独立审查包，可续跑同一轮")
+    v.add_argument("--keep-going",action="store_true",help="继续审查独立条目，明确报告草稿或复核未完成的条目")
+    v.add_argument("--revision",help="更改原文映射或命题的原因")
+    v.add_argument("--only",help="仅运行指定结果及其前置")
+    v.add_argument("--feedback",action="store_true",help="对失败的 Lean 战术调用 OpenAI API 重试")
+    v.add_argument("--archon-repair",action="store_true",help="在独立目录运行 Archon 的显式修复")
+    a=p.parse_args()
+    if a.command == "set-key":
+        if sys.platform != "darwin" or not sys.stdin.isatty():
+            p.error("请在 Mac 的交互终端运行 set-key / Run set-key in an interactive macOS terminal.")
+        result = subprocess.run(
+            ["/usr/bin/security", "add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", str(ROOT), "-w"],
+            env=ENV,
+        )
+        if result.returncode:
+            raise APIConfigurationError("密钥未保存 / The key was not saved.")
+        print("已保存到本项目的 macOS 钥匙串条目 / API key saved to Keychain for this project.")
+        return
+    if a.keep_going and not a.fresh:
+        p.error("--keep-going requires --fresh")
+    pdf=a.pdf.resolve(); out=a.out.resolve()
+    sha=digest(pdf.read_bytes())
+    out.mkdir(parents=True,exist_ok=True)
+    if any(out.iterdir()) and not (out/".audit.lock").is_file():
+        raise ValueError("输出目录已有其他数据"
+            " / The output directory already contains unrelated data.")
+    with (out/".audit.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if (out/"input.sha256").exists() and (out/"input.sha256").read_text().strip()!=sha:
+            raise ValueError("运行目录属于另一份 PDF"
+                " / This run directory belongs to a different PDF.")
+        mode_file=out/"fresh.json"
+        if a.fresh:
+            if not mode_file.exists() and any(p.name!=".audit.lock" for p in out.iterdir()):
+                raise ValueError("--fresh 首次运行需要空目录，以后可在同一目录续跑"
+                    " / Start the first --fresh run in an empty directory. The same directory can be used to resume it.")
+            if mode_file.exists() and load(mode_file).get("sha256")!=sha:
+                raise ValueError("从头生成记录与输入 PDF 不匹配"
+                    " / The record for the fresh run does not match the input PDF.")
+            if not mode_file.exists(): save(mode_file,{"sha256":sha})
+        elif mode_file.exists():
+            raise ValueError("此目录属于 --fresh 运行，请使用同一模式续跑"
+                " / This directory belongs to a --fresh run. Resume it in the same mode.")
+        write(out/"input.sha256",sha+"\n")
+        pages=pdf_pages(pdf)
+        save(out/"pages.json",pages)
+        seeds=page_inventory(pages)
+        save(out/"page-candidates.json",dict(sha256=sha,pages=seeds))
+        if not (BIN/"lean").is_file() and not shutil.which("lean",path=ENV["PATH"]):
+            raise ValueError("未找到固定版 Lean，请将 PROOF_AUDIT_DEPS 或项目 .local-deps 指向包含 vendor 和 toolchain 的已有安装"
+                " / The pinned Lean installation was not found. Point PROOF_AUDIT_DEPS or the project's .local-deps to an existing installation containing vendor and toolchain.")
+        pack=ROOT/"reviews"/(sha+".json")
+        meta={"lean":checked(["lean","--version"]),"mathlib":checked(["git","rev-parse","HEAD"],VENDOR/"mathlib"),
+              "rethlas":checked(["git","rev-parse","HEAD"],VENDOR/"Rethlas"),"rules_sha256":digest(policies().encode()),"engine":digest(Path(__file__).read_bytes()),"pdftotext":checked(["pdftotext","-v"]).splitlines()[0],
+              "mode":"fresh" if a.fresh else "review" if a.review else "registered" if pack.exists() else "generated"}
+        if "version 4.24.0," not in meta["lean"] or meta["mathlib"]!="f897ebcf72cd16f89ab4577d0c826cd14afaafc7" or meta["rethlas"]!="e7e48a6d30e7f0ddf0ed1909a594a1f0cfe2c2b7":
+            raise ValueError("依赖版本与项目固定版本不符"
+                " / The installed dependencies do not match the versions pinned by this project.")
+        if a.review: card=load(a.review)
+        elif not a.fresh and pack.exists(): card=load(pack)
+        elif (out/"generated.json").exists():
+            card=load(out/"generated.json")
+            if "page_review" not in card or card.get("source_version")!=1:
+                raise ValueError("该生成包使用旧版清单。请指定新目录逐页生成，或用 --review 在其他目录重放旧包"
+                    " / This generated packet uses an older inventory format. Generate a new page-by-page review in a new directory, or replay the old packet in another directory with --review.")
+        else:
+            card=propose(out,pages,pdf,sha,seeds,keep_going=True) if a.keep_going else propose(out,pages,pdf,sha,seeds)
+            validate(card,pages,sha)
+            save(out/("partial-generation.json" if card.get("partial_generation") else "generated.json"),card)
+        evidence=validate(card,pages,sha)
+        if "generation_settings" in card:
+            meta["packet_generation_settings"]=card["generation_settings"]
+        feedback=a.feedback or a.fresh or (not a.review and not pack.exists())
+        if feedback:
+            meta["new_request_provider"]="OpenAI Responses API"
+            meta["new_request_model"]=configured_model()
+        registered=not a.fresh and pack.is_file() and card==load(pack)
+        meta["registered"]=registered
+        items=topo(card["items"],"deps")
+        selected={x["id"] for x in items}
+        if a.only is not None:
+            if a.only not in selected: raise ValueError("未知结果 ID"
+                " / Unknown result ID.")
+            selected={a.only}
+            for x in reversed(items):
+                if x["id"] in selected: selected.update(x.get("deps",[]))
+        meta["only"]=a.only
+        locked=lockdata(card); key=digest(encode(locked).encode())
+        history=load(out/"history.json") if (out/"history.json").exists() else []
+        if card.get("partial_generation"):
+            # Archive the partial packet without replacing the last completed baseline.
+            save(out/"locks"/(key+".json"),locked)
+        elif not history or history[-1]["lock"]!=key:
+            if history and not a.revision: raise ValueError("原命题或页码映射已变，请提供 --revision 原因"
+                " / The source proposition or page mapping has changed. Provide the reason using --revision.")
+            history.append({"lock":key,"reason":a.revision or "首次核对","time":int(time.time())})
+            save(out/"locks"/(key+".json"),locked)
+            save(out/"history.json",history)
+        folder=out/"checks"/digest((key+encode(meta)+encode(card)+str(feedback)).encode())[:20]
+        folder.mkdir(parents=True,exist_ok=True)
+        save(folder/"review.json",card); save(folder/"toolchain.json",meta)
+        save(folder/"source-evidence.json",evidence)
+        outcomes=load(folder/"checkpoint.json") if (folder/"checkpoint.json").exists() else {}
+        passed={}
+        source_passed={}
+        for x in items:
+            i=x["id"]
+            if i in selected:
+                outcomes[i]=audit_item(x,folder/i,meta,passed,feedback,registered,evidence[i],source_passed)
+                save(folder/"checkpoint.json",outcomes)
+            source_passed[i]=outcomes.get(i,{}).get("status")=="pass"
+            passed[i]=outcomes.get(i,{}).get("assembly",{}).get("ok",False)
+        counts=report(card,outcomes,meta,folder,pages,seeds)
+        link=folder.relative_to(out).as_posix()
+        title="部分审查结果 / Partial audit results" if card.get("partial_generation") else "原证明审查 / Proof audit"
+        write(out/"report.md",f"# {title}\n\n[查看本次双语报告 / Open the bilingual report]({link}/report.md)\n")
+        print(folder/"report.md"); print(encode(counts))
+        if a.archon_repair:
+            exe=shutil.which("archon",path=ENV["PATH"])
+            if not exe: raise ValueError("原审查已保存。修复需先安装 Archon"
+                " / The original audit has been saved. Install Archon before requesting a repair.")
+            repair=Path(tempfile.mkdtemp(prefix="repair-",dir=out))
+            shutil.copytree(folder,repair/"audit-input")
+            write(repair/"USER_HINTS.md","仅在此目录修补 audit-input 中的未解证明，列出假设变更，保留审查记录。")
+            for cmd in ([exe,"init"],[exe,"loop","--safe"]):
+                rc,log=run(cmd,cwd=repair,timeout=1800)
+                write(repair/(cmd[1]+".log"),log)
+                if rc: raise ValueError("修复过程未完成，见 "+str(repair) +
+                    " / The repair did not finish. See the indicated directory.")
+if __name__=="__main__":
+    try:
+        main()
+    except (ValueError,OSError,KeyError,TypeError,IndexError) as e:
+        print("审查未完成 / Audit incomplete — "+str(e),file=sys.stderr); sys.exit(2)

@@ -1,0 +1,17 @@
+# Source documents, review packets and model output are local to each audit.
+/inputs/
+/reviews/
+/runs/
+
+# Pinned dependencies are installed by bootstrap.sh.
+/toolchain/
+/vendor/
+/.local-deps/
+/.proof-audit-install.*/
+
+.env
+.env.*
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store

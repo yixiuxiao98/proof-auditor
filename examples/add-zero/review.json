@@ -1,0 +1,59 @@
+{
+  "sha256": "4daece39564ed53b10e0aefd204adadd7c399b4f899128b50085cdaa317900e1",
+  "origin": "手工编写的演示审查包 / Hand-authored demonstration packet",
+  "source_version": 1,
+  "items": [
+    {
+      "id": "add_zero",
+      "name": "Proposition 1",
+      "kind": "proof",
+      "page": 1,
+      "anchor": "P1L1",
+      "quote": "Proposition 1. For every natural number n, n + 0 = n.",
+      "assumptions": [],
+      "deps": [],
+      "complete": true,
+      "final": "∀ n : Nat, n + 0 = n",
+      "steps": [
+        {
+          "id": "reduce",
+          "page": 1,
+          "anchor": "P1L3",
+          "quote": "Proof. By the recursion rule for addition at zero, n + 0 reduces to n.",
+          "goal": "∀ n : Nat, n + 0 = n",
+          "tactic": "intro n\nrfl",
+          "imports": [
+            "Std"
+          ],
+          "needs": [],
+          "refs": [],
+          "note": "对右加数为零使用自然数加法的定义。 / Unfold natural number addition at a zero right operand.",
+          "source": {
+            "start": "P1L3",
+            "end": "P1L3",
+            "cut": "",
+            "basis": [],
+            "later": []
+          },
+          "at_source": {
+            "status": "available",
+            "reason": "该处明确给出化简所用的递归规则。 / The source names the recursion rule at this step."
+          }
+        }
+      ],
+      "semantic_review": {
+        "faithful": true,
+        "reason": "原文与译文都对任意自然数断言右加零保持原值。 / Both statements assert right addition of zero for every natural number.",
+        "steps": [
+          {
+            "id": "reduce",
+            "faithful": true,
+            "reason": "原文与译文都对任意自然数断言右加零保持原值。 / Both statements assert right addition of zero for every natural number.",
+            "counter_domain": false
+          }
+        ]
+      },
+      "reviewed_claims_sha256": "b9f09e8326a35765aad75bb90855c04a8dc79978dfc60cf71875adb583e38787"
+    }
+  ]
+}
